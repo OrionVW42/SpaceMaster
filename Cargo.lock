@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "spacemaster"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "eframe",
  "png 0.17.16",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "spacemaster-setup"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "eframe",
  "winreg",

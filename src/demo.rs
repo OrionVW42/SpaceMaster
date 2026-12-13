@@ -160,6 +160,47 @@ pub fn items() -> Vec<Item> {
     app.paths.push(format!("{U}\\AppData\\Roaming\\PhotoTool"));
     v.push(app);
 
+    // Photos & media: screenshots and recordings (usually done with), and personal videos, music and photos
+    let shots = [
+        ("{U}\\Pictures\\Screenshots\\Screenshot 2024-03-02 101544.png", 2_400_000, 640),
+        ("{U}\\Pictures\\Screenshots\\Screenshot 2024-11-19 220301.png", 3_100_000, 390),
+        ("{U}\\Pictures\\Screenshots\\Screenshot 2025-06-07 091212.png", 1_900_000, 190),
+        ("{U}\\Videos\\Captures\\Space Game 2025-02-11 21-30-02.png", 4_200_000, 300),
+        ("{U}\\Pictures\\Screenshots\\Screenshot 2026-12-01 120000.png", 2_000_000, 12),
+        ("{U}\\Videos\\2024-08-14 19-02-55.mkv", 2_300_000_000, 480),
+        ("{U}\\Videos\\Captures\\Racing Game 2025-01-03 22-10-41.mp4", 870_000_000, 340),
+        ("{U}\\Videos\\Space Game\\Space Game 2025.09.12 - 20.44.10.03.DVR.mp4", 410_000_000, 90),
+        ("{U}\\Videos\\2026-11-30 21-12-03.mkv", 1_600_000_000, 13),
+        ("{U}\\Videos\\Shows\\Star.Voyage.S01E01.1080p.mkv", 1_400_000_000, 200),
+        ("{U}\\Videos\\Shows\\Star.Voyage.S01E02.1080p.mkv", 1_380_000_000, 200),
+        ("{U}\\Videos\\Movies\\The Long Road (2019).mkv", 4_600_000_000, 500),
+        ("{U}\\Videos\\Family\\Birthday 2025.mp4", 380_000_000, 400),
+        ("{U}\\Music\\Night Drive\\01 Neon Lights.flac", 42_000_000, 900),
+        ("{U}\\Music\\Night Drive\\02 Coastline.flac", 39_000_000, 900),
+        ("{U}\\Pictures\\Summer Trip 2025\\IMG_2041.jpg", 4_100_000, 170),
+        ("{U}\\Pictures\\Summer Trip 2025\\IMG_2042.jpg", 3_900_000, 170),
+        ("{U}\\Pictures\\Wallpapers\\mountains.png", 8_200_000, 700),
+    ];
+    for (p, size, age) in shots {
+        let path = p.replace("{U}", U);
+        let Some(c) = crate::media::classify(&path, size) else { continue };
+        let mut it = Item::new(Cat::Media, crate::win::leaf(&path), "", Safety::Review, Act::Personal);
+        it.paths.push(path);
+        it.size = size;
+        it.write = days(age);
+        it.kind = c.label.into();
+        it.group_hint = c.group;
+        it.media = Some(c.media);
+        if c.media.personal() {
+            it.bulk_skip = true;
+            it.note = format!("{}: kept unless you tick it yourself", c.label);
+            it.detail = "Your own file. SpaceMaster never ticks it for you: tick it yourself if you really want it gone.".into();
+        } else {
+            it.detail = "Usually safe to clear once you're done with it; it goes to the Recycle Bin.".into();
+        }
+        v.push(it);
+    }
+
     crate::rules::finalize(&mut v);
     v
 }

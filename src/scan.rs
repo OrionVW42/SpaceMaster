@@ -52,6 +52,8 @@ pub enum Where {
     Large,
     Downloads,
     Other,
+    /// A picture, video or song in a library folder (Pictures, Videos, Music, Desktop, OneDrive).
+    Media,
 }
 
 pub struct DevCache {
@@ -67,6 +69,7 @@ pub struct ScanResult {
     pub large: Vec<FileHit>,
     pub downloads: Vec<FileHit>,
     pub mids: Vec<FileHit>,
+    pub media: Vec<FileHit>,
     pub download_folders: Vec<Arc<Acc>>,
     pub app_folders: Vec<Arc<Acc>>,
     pub chromium: Vec<Arc<Acc>>,
@@ -88,6 +91,17 @@ pub struct Progress {
     pub current: Mutex<String>,
     pub phase: Mutex<String>,
     pub cancel: AtomicBool,
+    /// The drives being walked: (root, bytes in use on that drive).
+    pub drives: Mutex<Vec<(String, i64)>>,
+    /// Per drive letter (A=0 … Z=25): bytes looked at, folders still queued, finished.
+    pub drive_seen: [AtomicI64; 26],
+    pub drive_pending: [AtomicUsize; 26],
+    pub drive_done: [AtomicBool; 26],
+    /// Set once the drive walk is over and the rules / duplicate check are running.
+    pub walk_done: AtomicBool,
+}
+pub fn drive_index(path: &str) -> usize {
+    path.bytes().next().map(|c| (c.to_ascii_uppercase().wrapping_sub(b'A')) as usize).filter(|&i| i < 26).unwrap_or(25)
 }
 impl Progress {
     pub fn set_phase(&self, s: &str) {
@@ -109,7 +123,33 @@ struct Job {
     no_dev: bool,
     dot: bool,
     depth: u32,
+    /// Inside a picture/video/music library folder, and not inside a code or game project.
+    media: bool,
 }
+
+const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "heif", "tif", "tiff", "raw", "cr2", "cr3", "nef", "arw", "dng", "jxl", "avif"];
+const VIDEO_EXT: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "wmv", "flv", "m4v", "ts", "mpg", "mpeg", "m2ts", "3gp"];
+const AUDIO_EXT: &[&str] = &["mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "opus", "aiff", "alac"];
+/// Smallest file worth listing per kind (tiny thumbnails and icons are left out).
+fn media_min(name: &str) -> Option<i64> {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if IMAGE_EXT.contains(&ext.as_str()) {
+        Some(48 * 1024)
+    } else if VIDEO_EXT.contains(&ext.as_str()) {
+        Some(512 * 1024)
+    } else if AUDIO_EXT.contains(&ext.as_str()) {
+        Some(256 * 1024)
+    } else {
+        None
+    }
+}
+/// Folders that mark a code or game project: its art and textures are project files, not your photos.
+const PROJECT_FILES: &[&str] = &["package.json", "cargo.toml", "project.godot", "pyproject.toml", "requirements.txt", "go.mod", "pom.xml", "build.gradle", "cmakelists.txt", "makefile"];
+const PROJECT_EXT: &[&str] = &[".sln", ".csproj", ".uproject", ".vcxproj", ".xcodeproj", ".blend1"];
+/// A folder holding programs or scripts is an app, a game build or a tool: its pictures and sounds belong to it.
+/// (Not applied to the library folders themselves: one installer on the Desktop must not hide the whole Desktop.)
+const PROGRAM_EXT: &[&str] = &[".exe", ".dll", ".pck", ".py", ".js", ".mjs", ".cjs", ".jsx", ".tsx", ".html", ".bat", ".cmd", ".ps1", ".gd", ".cs", ".cpp", ".rs", ".lua", ".jar"];
+const NOT_MEDIA_DIRS: &[&str] = &["node_modules", "dist", "build", "bin", "obj", "target", "library", "temp", "cache", "thumbnails", ".git", "__pycache__", "site-packages"];
 
 const ROOT_SKIP: [&str; 13] = [
     "$Recycle.Bin", "System Volume Information", "Recovery", "$WinREAgent", "Windows.old", "$WINDOWS.~BT", "$Windows.~WS", "Config.Msi", "$SysReset", "$GetCurrent",
@@ -129,6 +169,7 @@ struct Shared {
     app_bases: Vec<String>,
     downloads: String,
     install_dirs: HashSet<String>,
+    media_roots: Vec<String>,
 }
 
 pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>, roots: Vec<String>) -> ScanResult {
@@ -144,10 +185,13 @@ pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>, roots: Vec<String
         app_bases: vec![b.roaming.clone(), b.local.clone(), b.local_low.clone()],
         downloads: b.downloads.clone(),
         install_dirs: install_dirs.into_iter().map(|s| s.to_lowercase()).collect(),
+        media_roots: guard::media_roots(),
     });
     prog.set_phase("Scanning drives");
+    *prog.drives.lock().unwrap_or_else(|e| e.into_inner()) =
+        roots.iter().map(|r| (r.clone(), win::disk_space(r).map(|(t, f)| (t - f) as i64).unwrap_or(0))).collect();
     for d in roots.clone() {
-        push(&sh, Job { dir: d, acc: None, no_large: false, in_app: false, no_dev: false, dot: false, depth: 0 });
+        push(&sh, Job { dir: d, acc: None, no_large: false, in_app: false, no_dev: false, dot: false, depth: 0, media: false });
     }
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     let handles: Vec<_> = (0..n)
@@ -160,6 +204,10 @@ pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>, roots: Vec<String
         let _ = h.join();
     }
     let mut res = std::mem::take(&mut *sh.res.lock().unwrap_or_else(|e| e.into_inner()));
+    for r in &roots {
+        prog.drive_done[drive_index(r)].store(true, Ordering::Relaxed);
+    }
+    prog.walk_done.store(true, Ordering::Relaxed);
     for a in &res.chromium {
         if let Some(p) = &a.parent {
             p.size.fetch_add(a.size(), Ordering::Relaxed);
@@ -175,10 +223,11 @@ pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>, roots: Vec<String
 
 /// The files the duplicate finder looks at, copied out so it can run while the rules are built.
 pub fn dup_candidates(r: &ScanResult) -> ScanResult {
-    ScanResult { large: r.large.clone(), downloads: r.downloads.clone(), mids: r.mids.clone(), ..Default::default() }
+    ScanResult { large: r.large.clone(), downloads: r.downloads.clone(), mids: r.mids.clone(), media: r.media.clone(), ..Default::default() }
 }
 
 fn push(sh: &Shared, j: Job) {
+    sh.prog.drive_pending[drive_index(&j.dir)].fetch_add(1, Ordering::SeqCst);
     sh.pending.fetch_add(1, Ordering::SeqCst);
     sh.queue.lock().unwrap_or_else(|e| e.into_inner()).push(j);
     sh.cv.notify_one();
@@ -202,8 +251,13 @@ fn worker(sh: &Shared) {
             sh.cv.notify_all();
             return;
         };
+        let di = drive_index(&j.dir);
         if !sh.prog.cancel.load(Ordering::Relaxed) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process(sh, j)));
+        }
+        // the last queued folder of a drive finished: that drive is done
+        if sh.prog.drive_pending[di].fetch_sub(1, Ordering::SeqCst) == 1 {
+            sh.prog.drive_done[di].store(true, Ordering::Relaxed);
         }
         if sh.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
             sh.cv.notify_all();
@@ -275,6 +329,20 @@ fn process(sh: &Shared, mut j: Job) {
     if custom_nodes && models && comfy {
         sh.res.lock().unwrap_or_else(|e| e.into_inner()).comfy_roots.push(j.dir.clone());
     }
+    // A code or game project: its pictures and sounds are project files, not personal media.
+    let is_project = (assets && projset)
+        || list.iter().any(|e| {
+            let low = e.name.to_lowercase();
+            if e.is_dir() {
+                low == ".git"
+            } else {
+                PROJECT_FILES.contains(&low.as_str()) || PROJECT_EXT.iter().any(|x| low.ends_with(x))
+            }
+        });
+    let is_media_root = sh.media_roots.iter().any(|m| eq_ic(m, &j.dir));
+    let is_program = !is_media_root && list.iter().any(|e| !e.is_dir() && { let low = e.name.to_lowercase(); PROGRAM_EXT.iter().any(|x| low.ends_with(x)) });
+    let is_project = is_project || is_program;
+    let here_media = j.media && !is_project;
 
     let mut dev_ok = !j.no_dev && !j.in_app && !j.no_large && !is_app_base && !j.dot && j.depth >= 1;
     if dev_ok {
@@ -287,6 +355,7 @@ fn process(sh: &Shared, mut j: Job) {
     let mut large = Vec::new();
     let mut mids = Vec::new();
     let mut dls = Vec::new();
+    let mut media = Vec::new();
     for e in &list {
         if e.is_dir() {
             if e.is_reparse() {
@@ -333,6 +402,9 @@ fn process(sh: &Shared, mut j: Job) {
                 no_dev: j.no_dev,
                 dot: j.dot || e.name.starts_with('.'),
                 depth: j.depth + 1,
+                // a library folder always starts fresh; inside one, media continues unless this folder is a project
+                media: sh.media_roots.iter().any(|m| eq_ic(m, &child))
+                    || (here_media && !e.name.starts_with('.') && !NOT_MEDIA_DIRS.contains(&e.name.to_lowercase().as_str())),
             };
             if is_app_base {
                 let a = Acc::new(&child, None);
@@ -360,6 +432,7 @@ fn process(sh: &Shared, mut j: Job) {
             continue;
         }
         sh.prog.bytes.fetch_add(e.size, Ordering::Relaxed);
+        sh.prog.drive_seen[drive_index(&j.dir)].fetch_add(e.size, Ordering::Relaxed);
         if let Some(a) = &j.acc {
             a.add(e.size, e.write);
         }
@@ -369,17 +442,20 @@ fn process(sh: &Shared, mut j: Job) {
         let hit = |w| FileHit { path: join(&j.dir, &e.name), size: e.size, write: e.write, create: e.create, attr: e.attr, dup: 0, dup_full: false, where_: w };
         if is_downloads {
             dls.push(hit(Where::Downloads));
+        } else if here_media && !j.dot && media_min(&e.name).map_or(false, |m| e.size >= m) {
+            media.push(hit(Where::Media));
         } else if !j.no_large && e.size >= LARGE_MIN {
             large.push(hit(Where::Large));
         } else if !j.no_large && !j.in_app && !j.dot && e.size >= DUP_MIN {
             mids.push(hit(Where::Other));
         }
     }
-    if !large.is_empty() || !mids.is_empty() || !dls.is_empty() {
+    if !large.is_empty() || !mids.is_empty() || !dls.is_empty() || !media.is_empty() {
         let mut r = sh.res.lock().unwrap_or_else(|e| e.into_inner());
         r.large.extend(large);
         r.mids.extend(mids);
         r.downloads.extend(dls);
+        r.media.extend(media);
     }
 }
 
@@ -511,11 +587,18 @@ fn find_duplicates(res: &mut ScanResult, prog: &Progress) {
     for i in 0..res.mids.len() {
         refs.push((2, i));
     }
+    // pictures, videos and songs of 1 MB+ (a copied photo is just as wasteful as a copied zip)
+    for (i, f) in res.media.iter().enumerate() {
+        if f.size >= 1024 * 1024 {
+            refs.push((3, i));
+        }
+    }
     let get = |res: &ScanResult, r: (u8, usize)| -> (String, i64) {
         let f = match r.0 {
             0 => &res.large[r.1],
             1 => &res.downloads[r.1],
-            _ => &res.mids[r.1],
+            2 => &res.mids[r.1],
+            _ => &res.media[r.1],
         };
         (f.path.clone(), f.size)
     };
@@ -598,7 +681,8 @@ fn find_duplicates(res: &mut ScanResult, prog: &Progress) {
             let f = match k {
                 0 => &mut res.large[i],
                 1 => &mut res.downloads[i],
-                _ => &mut res.mids[i],
+                2 => &mut res.mids[i],
+                _ => &mut res.media[i],
             };
             f.dup = next;
             f.dup_full = full;

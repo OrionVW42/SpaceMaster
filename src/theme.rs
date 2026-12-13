@@ -327,6 +327,11 @@ pub fn kind_icon(kind: &str) -> &'static str {
         "Folder" | "App folder" => "\u{E8B7}",
         "Build folder" => "\u{E943}",
         "Unfinished download" => "\u{E7BA}",
+        "Screenshot" => "\u{E722}",
+        "Screen or game recording" => "\u{E714}",
+        "Movie" | "TV episode" => "\u{E8B2}",
+        "Song or audio" => "\u{E8D6}",
+        "Picture" | "Photo from a phone or camera" => "\u{EB9F}",
         _ => "\u{E7C3}",
     }
 }

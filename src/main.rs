@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! SpaceMaster 2: a safe disk space cleaner for Windows 10/11. Nothing to install; runs as a single .exe.
 mod engine;
+mod media;
 mod guard;
 mod rules;
 mod scan;
@@ -49,6 +50,7 @@ fn page_from(name: &str) -> ui::Page {
         "dupes" => ui::Page::Cat(Dupes),
         "leftovers" => ui::Page::Cat(Leftovers),
         "settings" => ui::Page::Settings,
+        "media" => ui::Page::Cat(Media),
         _ => ui::Page::Overview,
     }
 }
@@ -118,6 +120,8 @@ fn main() {
         extras: args.iter().any(|a| a == "--extras"),
         group: arg(&args, "--group"),
         untick: args.iter().any(|a| a == "--untick"),
+        scan_shot: arg(&args, "--page").as_deref() == Some("scanning"),
+        tick_personal: args.iter().any(|a| a == "--tick-personal"),
         frames: 0,
         sent: false,
     });

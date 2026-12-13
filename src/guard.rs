@@ -31,6 +31,8 @@ pub struct Guard {
     win_allow: Vec<String>,
     pd_allow: Vec<String>,
     model_stores: Vec<String>,
+    /// Picture, video and music libraries (and the Desktop) where personal media is looked for.
+    media_roots: Vec<String>,
 }
 
 const BAD_PARTS: [&str; 18] = [
@@ -88,6 +90,21 @@ pub fn init() {
 
     for csidl in [0x10, 0x05, 0x27, 0x0d, 0x0e] {
         add_to(&mut n.personal, &win::shell_folder(csidl));
+    }
+    // Desktop, Pictures, Music, Videos (wherever Windows keeps them, OneDrive included)
+    for csidl in [0x10, 0x27, 0x0d, 0x0e] {
+        add_to(&mut n.media_roots, &win::shell_folder(csidl));
+    }
+    for v in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        let od = env(v);
+        if !od.is_empty() {
+            for sub in ["Pictures", "Desktop", "Videos", "Music"] {
+                let p = join(&od, sub);
+                if win::dir_exists(&p) {
+                    add_to(&mut n.media_roots, &p);
+                }
+            }
+        }
     }
     add_to(&mut n.personal, &b.downloads);
     for v in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
@@ -151,6 +168,9 @@ pub fn add_model_store(p: &str) {
 }
 pub fn model_stores() -> Vec<String> {
     g().model_stores.clone()
+}
+pub fn media_roots() -> Vec<String> {
+    g().media_roots.clone()
 }
 
 fn depth(full: &str) -> usize {

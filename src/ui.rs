@@ -1,5 +1,6 @@
 //! The SpaceMaster window: overview, category pages, duplicates, review, cleaning and results.
 use crate::engine::{self, CleanResult, Keep, ScanOutput};
+use crate::media::Media;
 use crate::rules::{Act, Cat, Item, Outcome, Safety};
 use crate::scan::Progress;
 use crate::theme::*;
@@ -34,6 +35,8 @@ enum GroupBy {
     Type,
     Age,
     Extracted,
+    /// Shows grouped by series, songs by album, photos by folder, movies together.
+    Smart,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
@@ -45,6 +48,38 @@ enum Tab {
     Other,
 }
 const TABS: [(Tab, &str); 6] = [(Tab::All, "All"), (Tab::Archives, "Archives"), (Tab::Installers, "Installers"), (Tab::Media, "Videos, music & pictures"), (Tab::Folders, "Folders"), (Tab::Other, "Other")];
+const MEDIA_TABS: [(Option<Media>, &str); 6] = [
+    (None, "All"),
+    (Some(Media::Screenshot), "Screenshots"),
+    (Some(Media::Recording), "Screen recordings"),
+    (Some(Media::Video), "Videos & movies"),
+    (Some(Media::Music), "Music"),
+    (Some(Media::Photo), "Photos"),
+];
+
+/// Is this item listed on that page? Big pictures/videos show both under Large files and Photos & media.
+fn on_page(it: &Item, c: Cat) -> bool {
+    match c {
+        Cat::Large => it.cat == Cat::Large || (it.cat == Cat::Media && it.size >= crate::scan::LARGE_MIN),
+        Cat::Media => it.cat == Cat::Media || (it.cat == Cat::Large && it.media.is_some()),
+        _ => it.cat == c,
+    }
+}
+
+/// Exactly what a page shows right now: its items, narrowed by the open tab, the Show filter and the search box.
+fn page_items(items: &[Item], c: Cat, view: &View) -> Vec<usize> {
+    (0..items.len())
+        .filter(|&i| {
+            let it = &items[i];
+            on_page(it, c)
+                && (c != Cat::Downloads || view.tab == Tab::All || tab_of(it) == view.tab)
+                && (c != Cat::Media || view.mtab.map_or(true, |m| it.media == Some(m)))
+                && view.filter.map_or(true, |s| it.safety == s)
+                && search_hit(it, &view.search)
+        })
+        .collect()
+}
+
 fn tab_of(it: &Item) -> Tab {
     match it.kind.as_str() {
         "Archive" | "Disk image" => Tab::Archives,
@@ -63,14 +98,31 @@ struct View {
     filter: Option<Safety>,
     search: String,
     tab: Tab,
+    /// Photos & media: the open tab (None = All).
+    mtab: Option<Media>,
 }
 fn default_view(c: Cat) -> View {
     let group = match c {
         Cat::Large | Cat::Dupes => GroupBy::None,
-        Cat::Downloads => GroupBy::Type,
+        Cat::Downloads | Cat::Media => GroupBy::Type,
         _ => GroupBy::Safety,
     };
-    View { sort: SortKey::Size, desc: true, group, filter: None, search: String::new(), tab: Tab::All }
+    View { sort: SortKey::Size, desc: true, group, filter: None, search: String::new(), tab: Tab::All, mtab: None }
+}
+
+/// The way each media tab opens: screenshots and recordings oldest first (you're probably done with those),
+/// shows by series, songs by album, photos by folder.
+fn media_tab_view(v: &mut View, m: Option<Media>) {
+    v.mtab = m;
+    let (sort, desc, group) = match m {
+        Some(Media::Screenshot) | Some(Media::Recording) => (SortKey::Date, false, GroupBy::Age),
+        Some(Media::Video) | Some(Media::Music) => (SortKey::Name, false, GroupBy::Smart),
+        Some(Media::Photo) => (SortKey::Date, true, GroupBy::Smart),
+        None => (SortKey::Size, true, GroupBy::Type),
+    };
+    v.sort = sort;
+    v.desc = desc;
+    v.group = group;
 }
 
 fn extract_group(it: &Item) -> (&'static str, u8, Color32) {
@@ -91,12 +143,17 @@ fn cat_info(c: Cat) -> (&'static str, &'static str, &'static str) {
         Cat::Games => ("Games", "\u{E7FC}", "Driver installers that are already installed, shader caches and launcher caches. Game installs and saves are never included."),
         Cat::Ai => ("AI & dev tools", "\u{E99A}", "Download caches from pip, npm and friends, ComfyUI previews, stale build folders, and lossless compaction of AI conversations. Models, outputs and chats are kept."),
         Cat::Downloads => ("Downloads", "\u{E896}", "Everything in your Downloads folder. Installers for things you already have installed are pre-selected; everything else is your call."),
+        Cat::Media => (
+            "Photos & media",
+            "\u{E8B9}",
+            "Screenshots, screen recordings, videos, music and photos from your Pictures, Videos, Music and Desktop folders. Screenshots and recordings are listed oldest first. Your photos, videos and music are never ticked for you.",
+        ),
         Cat::Large => ("Large files", "\u{E7C3}", "The biggest files on your drives outside Windows and installed programs. Nothing here is pre-selected. Group them by folder, type or age to see where space went."),
         Cat::Dupes => ("Duplicates", "\u{E8C8}", "Files that exist more than once with identical content. One copy in every set is always kept; choose which one, then pick the extra copies to remove."),
         Cat::Leftovers => ("Leftovers", "\u{E74D}", "Folders that uninstalled games and apps left behind. They can hold old saves or settings, so they are never pre-selected and go to the Recycle Bin."),
     }
 }
-const NAV: [Cat; 8] = [Cat::System, Cat::Apps, Cat::Games, Cat::Ai, Cat::Downloads, Cat::Large, Cat::Dupes, Cat::Leftovers];
+const NAV: [Cat; 9] = [Cat::System, Cat::Apps, Cat::Games, Cat::Ai, Cat::Downloads, Cat::Media, Cat::Large, Cat::Dupes, Cat::Leftovers];
 
 pub struct ShotCfg {
     pub file: String,
@@ -105,6 +162,8 @@ pub struct ShotCfg {
     pub extras: bool,
     pub group: Option<String>,
     pub untick: bool,
+    pub scan_shot: bool,
+    pub tick_personal: bool,
     pub frames: u32,
     pub sent: bool,
 }
@@ -119,6 +178,28 @@ struct ReviewState {
     include_keepers: bool,
     /// Items unticked on the review screen: left out of this clean.
     off: HashSet<usize>,
+    /// Only these items (the page you were on); None = everything selected.
+    scope: Option<HashSet<usize>>,
+    /// Empty the Recycle Bin when the clean-up is done.
+    empty_bin: bool,
+    /// The user confirmed that the ticked personal photos / videos / music really may go.
+    personal_ok: bool,
+}
+fn is_personal(it: &Item) -> bool {
+    it.media.map_or(false, |m| m.personal())
+}
+impl ReviewState {
+    fn new(scope: Option<HashSet<usize>>) -> ReviewState {
+        ReviewState { permanent: false, include_keepers: false, off: HashSet::new(), scope, empty_bin: update::setting("empty_bin").map_or(true, |v| v != "0"), personal_ok: false }
+    }
+    /// Shown on the final check (ticked in the lists, on the chosen page, not a kept duplicate unless allowed).
+    fn listed(&self, items: &[Item], d: &Dups, i: usize) -> bool {
+        items[i].selected && self.scope.as_ref().map_or(true, |s| s.contains(&i)) && (self.include_keepers || !d.is_keeper(i))
+    }
+    /// Will really be cleaned.
+    fn cleans(&self, items: &[Item], d: &Dups, i: usize) -> bool {
+        self.listed(items, d, i) && !self.off.contains(&i) && (self.personal_ok || !is_personal(&items[i]))
+    }
 }
 struct Cleaning {
     rx: mpsc::Receiver<CleanResult>,
@@ -170,7 +251,8 @@ enum A {
     Nav(Page),
     Scan,
     CancelScan,
-    Review,
+    /// Open the final check: Some(items) = only those (the page you're on), None = everything selected.
+    Review(Option<Vec<usize>>),
     Back,
     Clean,
     CloseDone,
@@ -409,9 +491,10 @@ impl App {
                         s.prog.cancel.store(true, Ordering::Relaxed);
                     }
                 }
-                A::Review => {
-                    if self.items.iter().any(|i| i.selected) {
-                        self.review = Some(ReviewState { permanent: false, include_keepers: false, off: HashSet::new() });
+                A::Review(scope) => {
+                    let scope: Option<HashSet<usize>> = scope.map(|v| v.into_iter().collect());
+                    if self.items.iter().enumerate().any(|(i, it)| it.selected && scope.as_ref().map_or(true, |s| s.contains(&i))) {
+                        self.review = Some(ReviewState::new(scope));
                     }
                 }
                 A::Back => {
@@ -517,11 +600,12 @@ impl App {
     fn start_clean(&mut self, d: &Dups) {
         let Some(rv) = &self.review else { return };
         let permanent = rv.permanent;
-        let include_keepers = rv.include_keepers;
-        let off = rv.off.clone();
-        let mut idx: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].selected && (include_keepers || !d.is_keeper(i)) && !off.contains(&i)).collect();
-        for &i in &off {
-            self.items[i].selected = false; // unticked on the review screen: not cleaned, and no longer selected
+        let empty_bin = rv.empty_bin;
+        let mut idx: Vec<usize> = (0..self.items.len()).filter(|&i| rv.cleans(&self.items, d, i)).collect();
+        let unticked: Vec<usize> = (0..self.items.len()).filter(|&i| rv.listed(&self.items, d, i) && !rv.cleans(&self.items, d, i)).collect();
+        update::set_setting("empty_bin", if empty_bin { "1" } else { "0" });
+        for i in unticked {
+            self.items[i].selected = false; // left out on the review screen: not cleaned, and no longer selected
         }
         idx.sort_by(|&a, &b| self.items[b].size.cmp(&self.items[a].size));
         if idx.is_empty() {
@@ -536,7 +620,7 @@ impl App {
         std::thread::spawn(move || {
             let cancel = AtomicBool::new(false);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                engine::clean(&sel, permanent, &|i, what| *st.lock().unwrap_or_else(|e| e.into_inner()) = (i, what.to_string()), &cancel)
+                engine::clean(&sel, permanent, empty_bin, &|i, what| *st.lock().unwrap_or_else(|e| e.into_inner()) = (i, what.to_string()), &cancel)
             }))
             .unwrap_or_else(|_| CleanResult { log: vec!["Stopped early because of an unexpected problem. Nothing outside the selection was touched.".into()], ..Default::default() });
             let _ = tx.send(res);
@@ -596,6 +680,15 @@ fn button(ui: &mut Ui, label: &str, icon: Option<&str>, kind: B, enabled: bool) 
     } else {
         resp
     }
+}
+
+/// An icon (in the icon font) followed by text that wraps: icons inside normal text show as empty boxes.
+fn icon_label(ui: &mut Ui, icon: &str, col: Color32, text: egui::RichText) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(egui::RichText::new(icon).font(ficon(13.0)).color(col));
+        ui.label(text);
+    });
 }
 
 fn icon_button(ui: &mut Ui, rect: Rect, id: egui::Id, icon: &str, tip: &str) -> bool {
@@ -734,6 +827,30 @@ impl App {
     fn shot_step(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.shot else { return };
         if !self.scanned {
+            // `--page scanning`: a picture of the scan screen itself, taken while the drives are being walked
+            if s.scan_shot && self.scanning.is_some() {
+                s.frames += 1;
+                if s.frames == 40 && !s.sent {
+                    s.sent = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                }
+                let file = s.file.clone();
+                let mut done = false;
+                ctx.input(|i| {
+                    for e in &i.raw.events {
+                        if let egui::Event::Screenshot { image, .. } = e {
+                            let _ = save_png(&file, image.size[0] as u32, image.size[1] as u32, image.as_raw());
+                            done = true;
+                        }
+                    }
+                });
+                if done {
+                    if let Some(sc) = &self.scanning {
+                        sc.prog.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             return;
         }
         if s.frames == 0 {
@@ -744,19 +861,39 @@ impl App {
                     if g == "archives" {
                         v.tab = Tab::Archives;
                     }
-                    v.group = match g.as_str() {
-                        "archives" => GroupBy::Extracted,
-                        "folder" => GroupBy::Folder,
-                        "type" => GroupBy::Type,
-                        "age" => GroupBy::Age,
-                        "safety" => GroupBy::Safety,
-                        _ => GroupBy::None,
+                    let m = match g.as_str() {
+                        "screenshots" => Some(Some(Media::Screenshot)),
+                        "recordings" => Some(Some(Media::Recording)),
+                        "videos" => Some(Some(Media::Video)),
+                        "music" => Some(Some(Media::Music)),
+                        "photos" => Some(Some(Media::Photo)),
+                        _ => None,
                     };
+                    if let Some(m) = m {
+                        media_tab_view(v, m);
+                    } else {
+                        v.group = match g.as_str() {
+                            "archives" => GroupBy::Extracted,
+                            "folder" => GroupBy::Folder,
+                            "type" => GroupBy::Type,
+                            "age" => GroupBy::Age,
+                            "safety" => GroupBy::Safety,
+                            "smart" => GroupBy::Smart,
+                            _ => GroupBy::None,
+                        };
+                    }
                 }
             }
             let extras = s.extras;
             let review = s.review;
             let untick = s.untick;
+            if s.tick_personal {
+                // screenshot of the personal-files confirmation: tick two personal files by hand
+                let pers: Vec<usize> = (0..self.items.len()).filter(|&i| is_personal(&self.items[i])).take(2).collect();
+                for i in pers {
+                    self.items[i].selected = true;
+                }
+            }
             if extras {
                 let d = self.dups();
                 self.apply(vec![A::Extras(None)], &d);
@@ -768,7 +905,7 @@ impl App {
                     off.extend(sel.iter().copied().filter(|&i| self.items[i].act == Act::Personal).take(1));
                     off.extend(sel.iter().copied().filter(|&i| self.items[i].act != Act::Personal).take(2));
                 }
-                self.review = Some(ReviewState { permanent: false, include_keepers: false, off });
+                self.review = Some({ let mut r = ReviewState::new(None); r.off = off; r });
             }
         }
         let s = self.shot.as_mut().expect("shot");
@@ -902,16 +1039,17 @@ fn nav_stats(app: &App, c: Cat, d: &Dups) -> (usize, i64) {
         let size: i64 = d.sets.iter().map(|(id, _)| d.reclaim(&app.items, *id)).sum();
         return (n, size);
     }
-    let l: Vec<&Item> = app.items.iter().filter(|i| i.cat == c).collect();
+    let l: Vec<&Item> = app.items.iter().filter(|i| on_page(i, c)).collect();
     (l.len(), l.iter().filter(|i| i.selectable() && !i.needs_admin_only).map(|i| i.size).sum())
 }
 
 // ---------- bottom action bar ----------
-fn sel_totals(items: &[Item], d: &Dups, permanent: bool, include_keepers: bool, off: &HashSet<usize>) -> (usize, i64, Vec<(Outcome, i64, usize)>) {
+/// (count, size, size per outcome) of the items `pick` accepts.
+fn sel_totals(items: &[Item], permanent: bool, pick: &dyn Fn(usize) -> bool) -> (usize, i64, Vec<(Outcome, i64, usize)>) {
     let mut by: HashMap<Outcome, (i64, usize)> = HashMap::new();
     let (mut n, mut size) = (0, 0);
     for (i, it) in items.iter().enumerate() {
-        if !it.selected || (!include_keepers && d.is_keeper(i)) || off.contains(&i) {
+        if !pick(i) {
             continue;
         }
         n += 1;
@@ -929,7 +1067,7 @@ fn action_bar(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     let full = ui.max_rect();
     let p = ui.painter().clone();
     p.line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, LINE));
-    let (n, size, by) = sel_totals(&app.items, d, false, false, &HashSet::new());
+    let (n, size, by) = sel_totals(&app.items, false, &|i| app.items[i].selected && !d.is_keeper(i));
     let x0 = full.left() + 28.0;
     if n == 0 {
         p.text(Pos2::new(x0, full.top() + 32.0), Align2::LEFT_CENTER, "Nothing selected", fsb(18.0), TEXT);
@@ -948,24 +1086,43 @@ fn action_bar(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
             x += w;
         }
         let legend: Vec<String> = by.iter().map(|(o, s, _)| format!("{} {}", outcome_legend(*o), size_str(*s))).collect();
-        p.text(Pos2::new(x0, full.top() + 68.0), Align2::LEFT_CENTER, format!("{}   ·   nothing happens until you confirm", legend.join("   ·   ")), f(12.0), MUTED);
+        text_line(ui, &p, Pos2::new(x0, full.top() + 68.0), Align2::LEFT_CENTER, &format!("{}   ·   nothing happens until you confirm", legend.join("   ·   ")), f(12.0), MUTED, (full.width() - 620.0).max(220.0));
     }
-    let r = Rect::from_min_max(Pos2::new(full.right() - 560.0, full.top()), Pos2::new(full.right() - 24.0, full.bottom()));
+    let r = Rect::from_min_max(Pos2::new(full.right() - 760.0, full.top()), Pos2::new(full.right() - 24.0, full.bottom()));
     ui.allocate_ui_at_rect(r, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if button(ui, "Review & clean", Some("\u{E72A}"), B::Primary, n > 0).clicked() {
-                acts.push(A::Review);
-            }
-            if let Page::Cat(c) = app.page {
-                if c != Cat::Dupes {
-                    let shown: Vec<usize> = (0..app.items.len()).filter(|&i| app.items[i].cat == c).collect();
-                    if button(ui, "Clear page", None, B::Ghost, shown.iter().any(|&i| app.items[i].selected)).clicked() {
-                        acts.push(A::Set(shown.clone(), false));
+            match app.page {
+                Page::Cat(c) => {
+                    // what is ticked on this page / tab, exactly as it is shown
+                    let shown: Vec<usize> = if c == Cat::Dupes {
+                        d.set_of.keys().copied().collect()
+                    } else {
+                        let v = app.views.get(&c).cloned().unwrap_or_else(|| default_view(c));
+                        page_items(&app.items, c, &v)
+                    };
+                    let here: Vec<usize> = shown.iter().copied().filter(|&i| app.items[i].selected && !d.is_keeper(i)).collect();
+                    let here_size: i64 = here.iter().map(|&i| app.items[i].size).sum();
+                    let where_ = if matches!(c, Cat::Media | Cat::Downloads) { "this tab" } else { "this page" };
+                    if button(ui, &format!("Clean {where_}  ·  {}", size_str(here_size)), Some("\u{E72A}"), B::Primary, !here.is_empty())
+                        .on_hover_text(format!("Opens the final check with only the {} ticked {} you're looking at", plural(here.len(), "item", "items"), where_))
+                        .clicked()
+                    {
+                        acts.push(A::Review(Some(here.clone())));
                     }
-                    let safe: Vec<usize> = shown.iter().copied().filter(|&i| app.items[i].safety == Safety::Safe).collect();
-                    if !safe.is_empty() && button(ui, "Select safe only", None, B::Ghost, true).clicked() {
-                        acts.push(A::Set(shown.clone(), false));
-                        acts.push(A::Set(safe, true));
+                    if button(ui, &format!("Review everything  ·  {}", n), None, B::Ghost, n > 0).on_hover_text("Opens the final check with everything you ticked, on every page").clicked() {
+                        acts.push(A::Review(None));
+                    }
+                    if c != Cat::Dupes {
+                        let safe: Vec<usize> = shown.iter().copied().filter(|&i| app.items[i].safety == Safety::Safe).collect();
+                        if !safe.is_empty() && button(ui, "Select safe only", None, B::Ghost, true).on_hover_text("Ticks only the items marked SAFE here and unticks the rest").clicked() {
+                            acts.push(A::Set(shown.clone(), false));
+                            acts.push(A::Set(safe, true));
+                        }
+                    }
+                }
+                _ => {
+                    if button(ui, "Review & clean", Some("\u{E72A}"), B::Primary, n > 0).clicked() {
+                        acts.push(A::Review(None));
                     }
                 }
             }
@@ -995,6 +1152,10 @@ fn overview(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
                 hero(ui, app, d, acts);
             }
             ui.add_space(22.0);
+            if !app.scanned && app.scanning.is_none() {
+                how_it_works(ui);
+                ui.add_space(22.0);
+            }
             if app.scanned && app.scanning.is_none() {
                 tiles(ui, app, d, acts);
                 ui.add_space(22.0);
@@ -1044,7 +1205,7 @@ fn hero(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     let g = ui.fonts(|f| f.layout_job(job));
     p.galley(Pos2::new(r.left() + 36.0, r.top() + 112.0), g, SUB);
     // ring: selected share of what can be removed
-    let (_, sel_size, _) = sel_totals(&app.items, d, false, false, &HashSet::new());
+    let (_, sel_size, _) = sel_totals(&app.items, false, &|i| app.items[i].selected && !d.is_keeper(i));
     let total = safe + more;
     let frac = if total > 0 { sel_size as f32 / total as f32 } else { 0.0 };
     ring(&p, rc, 78.0, 10.0, if app.scanned { frac.max(0.02) } else { 0.0 }, ACCENT, alpha(LINE, 0.9));
@@ -1060,7 +1221,7 @@ fn hero(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
         ui.horizontal(|ui| {
             if app.scanned {
                 if button(ui, "Review & clean", Some("\u{E72A}"), B::Primary, app.items.iter().any(|i| i.selected)).clicked() {
-                    acts.push(A::Review);
+                    acts.push(A::Review(None));
                 }
                 if button(ui, "Scan again", Some("\u{E72C}"), B::Ghost, true).clicked() {
                     acts.push(A::Scan);
@@ -1108,50 +1269,104 @@ fn overview_numbers(app: &App) -> (i64, i64, usize) {
 }
 
 fn scan_progress(ui: &mut Ui, s: &Scanning, acts: &mut Vec<A>) {
+    let drives = s.prog.drives.lock().map(|d| d.clone()).unwrap_or_default();
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 330.0), Sense::hover());
+    let bars_h = 64.0 * drives.len().max(1) as f32 + 80.0;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 250.0 + bars_h + 64.0), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, Rounding::same(22.0), CARD);
     p.rect_stroke(r, Rounding::same(22.0), Stroke::new(1.0, LINE));
     let t = ui.input(|i| i.time);
-    let c = Pos2::new(r.left() + 170.0, r.center().y);
-    glow(&p.with_clip_rect(r.shrink(1.0)), c, 200.0, ACCENT, 1.0);
-    ring(&p, c, 96.0, 3.0, 1.0, alpha(LINE, 0.9), Color32::TRANSPARENT);
-    spinner_arc(&p, c, 96.0, 6.0, t, ACCENT);
-    spinner_arc(&p, c, 78.0, 3.0, -t * 0.7 + 2.0, ACCENT2);
+    let c = Pos2::new(r.left() + 140.0, r.top() + 125.0);
+    glow(&p.with_clip_rect(r.shrink(1.0)), c, 180.0, ACCENT, 0.9);
+    ring(&p, c, 82.0, 3.0, 1.0, alpha(LINE, 0.9), Color32::TRANSPARENT);
+    spinner_arc(&p, c, 82.0, 6.0, t, ACCENT);
+    spinner_arc(&p, c, 66.0, 3.0, -t * 0.7 + 2.0, ACCENT2);
     let files = s.prog.files.load(Ordering::Relaxed);
     let bytes = s.prog.bytes.load(Ordering::Relaxed);
-    p.text(c + Vec2::new(0.0, -10.0), Align2::CENTER_CENTER, fmt_n(files), fb(26.0), TEXT);
-    p.text(c + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "files checked", f(12.5), MUTED);
-    let x = r.left() + 330.0;
-    p.text(Pos2::new(x, r.top() + 70.0), Align2::LEFT_CENTER, "SCANNING", fsb(11.0), ACCENT);
-    p.text(Pos2::new(x, r.top() + 106.0), Align2::LEFT_CENTER, s.prog.phase(), fb(28.0), TEXT);
-    p.text(Pos2::new(x, r.top() + 146.0), Align2::LEFT_CENTER, format!("{} of data looked at  ·  {:.0} s", size_str(bytes), s.t0.elapsed().as_secs_f64()), f(14.5), SUB);
+    p.text(c + Vec2::new(0.0, -10.0), Align2::CENTER_CENTER, fmt_n(files), fb(24.0), TEXT);
+    p.text(c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, "files checked", f(12.0), MUTED);
+    let x = r.left() + 270.0;
+    p.text(Pos2::new(x, r.top() + 50.0), Align2::LEFT_CENTER, "SCANNING  ·  READ-ONLY, NOTHING IS CHANGED", fsb(11.0), ACCENT);
+    p.text(Pos2::new(x, r.top() + 84.0), Align2::LEFT_CENTER, s.prog.phase(), fb(26.0), TEXT);
+    p.text(Pos2::new(x, r.top() + 120.0), Align2::LEFT_CENTER, format!("{} looked at  ·  {:.0} s", size_str(bytes), s.t0.elapsed().as_secs_f64()), f(14.0), SUB);
     let cur = s.prog.current();
-    let sp = short_path(ui, &cur, f(12.5), r.right() - x - 40.0);
-    text_line(ui, &p, Pos2::new(x, r.top() + 178.0), Align2::LEFT_CENTER, &sp, f(12.5), DIM, r.right() - x - 40.0);
-    p.text(Pos2::new(x, r.top() + 214.0), Align2::LEFT_CENTER, "Read-only: nothing is changed while scanning. Windows, Program Files and system folders are skipped.", f(12.5), MUTED);
-    let br = Rect::from_min_size(Pos2::new(x, r.bottom() - 74.0), Vec2::new(300.0, 44.0));
+    let sp = short_path(ui, &cur, f(12.0), r.right() - x - 40.0);
+    text_line(ui, &p, Pos2::new(x, r.top() + 148.0), Align2::LEFT_CENTER, &sp, f(12.0), DIM, r.right() - x - 40.0);
+    p.text(Pos2::new(x, r.top() + 184.0), Align2::LEFT_CENTER, "Windows, Program Files and system folders are skipped. Nothing is deleted until you say so.", f(12.5), MUTED);
+    // one real bar per drive: fills as that drive's files are looked at, turns green when its last folder is done
+    let bx = r.left() + 36.0;
+    let bw = r.width() - 72.0;
+    let mut y = r.top() + 248.0;
+    for (root, used) in &drives {
+        let di = crate::scan::drive_index(root);
+        let seen = s.prog.drive_seen[di].load(Ordering::Relaxed);
+        let done = s.prog.drive_done[di].load(Ordering::Relaxed);
+        let frac = if done { 1.0 } else { (seen as f32 / (*used).max(1) as f32).clamp(0.02, 0.97) };
+        let (label, _) = win::volume_info(root);
+        let name = format!("{} ({})", if label.is_empty() { "Local Disk" } else { &label }, root.trim_end_matches('\\'));
+        p.text(Pos2::new(bx, y), Align2::LEFT_CENTER, &name, fsb(14.0), TEXT);
+        let right = if done { format!("Done  ·  {} looked at", size_str(seen)) } else { format!("{} of {} in use", size_str(seen), size_str(*used)) };
+        p.text(Pos2::new(bx + bw, y), Align2::RIGHT_CENTER, right, f(12.5), if done { SAFE } else { MUTED });
+        let bar = Rect::from_min_size(Pos2::new(bx, y + 16.0), Vec2::new(bw, 12.0));
+        p.rect_filled(bar, Rounding::same(6.0), Color32::from_rgb(10, 13, 20));
+        p.rect_stroke(bar, Rounding::same(6.0), Stroke::new(1.0, LINE));
+        let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height()));
+        let col = if done { SAFE } else { ACCENT };
+        p.rect_filled(fill.expand(2.0), Rounding::same(8.0), alpha(col, 0.12));
+        p.rect_filled(fill, Rounding::same(6.0), col);
+        if !done {
+            // a light sweep running along the filled part, so you can see it working
+            let pc = p.with_clip_rect(fill);
+            let sweep = ((t * 0.9) % 1.4) as f32 / 1.4;
+            let sx = fill.left() + (fill.width() + 120.0) * sweep - 120.0;
+            grad_rect(&pc, Rect::from_min_size(Pos2::new(sx, fill.top()), Vec2::new(60.0, fill.height())), alpha(Color32::WHITE, 0.0), alpha(Color32::WHITE, 0.35), true);
+            grad_rect(&pc, Rect::from_min_size(Pos2::new(sx + 60.0, fill.top()), Vec2::new(60.0, fill.height())), alpha(Color32::WHITE, 0.35), alpha(Color32::WHITE, 0.0), true);
+        } else {
+            p.text(Pos2::new(fill.right() - 12.0, bar.center().y), Align2::CENTER_CENTER, "\u{E73E}", ficon(9.0), ON_ACCENT);
+        }
+        y += 64.0;
+    }
+    // after the drives: measuring caches and checking duplicates (no fixed length, so a moving bar)
+    let walk_done = s.prog.walk_done.load(Ordering::Relaxed);
+    p.text(Pos2::new(bx, y), Align2::LEFT_CENTER, "Measuring caches and checking for identical copies", fsb(14.0), if walk_done { TEXT } else { MUTED });
+    p.text(Pos2::new(bx + bw, y), Align2::RIGHT_CENTER, if walk_done { "working…" } else { "starts when the drives are done" }, f(12.5), MUTED);
+    let bar = Rect::from_min_size(Pos2::new(bx, y + 16.0), Vec2::new(bw, 12.0));
+    p.rect_filled(bar, Rounding::same(6.0), Color32::from_rgb(10, 13, 20));
+    p.rect_stroke(bar, Rounding::same(6.0), Stroke::new(1.0, LINE));
+    if walk_done {
+        let pc = p.with_clip_rect(bar);
+        let k = ((t * 0.8).sin() * 0.5 + 0.5) as f32;
+        let seg_w = bar.width() * 0.28;
+        let sx = bar.left() + (bar.width() - seg_w) * k;
+        let seg = Rect::from_min_size(Pos2::new(sx, bar.top()), Vec2::new(seg_w, bar.height()));
+        pc.rect_filled(seg, Rounding::same(6.0), ACCENT2);
+        pc.rect_filled(seg.expand(3.0), Rounding::same(8.0), alpha(ACCENT2, 0.15));
+    }
+    // last, so the page carries on below the card (placing a widget moves the layout cursor)
+    let br = Rect::from_min_size(Pos2::new(bx, r.bottom() - 58.0), Vec2::new(300.0, 44.0));
     ui.allocate_ui_at_rect(br, |ui| {
         if button(ui, "Stop scan", Some("\u{E711}"), B::Ghost, true).clicked() {
             acts.push(A::CancelScan);
         }
     });
+    ui.ctx().request_repaint();
 }
 
 fn tiles(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     ui.label(egui::RichText::new("WHAT WAS FOUND").font(fsb(11.0)).color(MUTED));
     ui.add_space(4.0);
     let w = ui.available_width();
-    let cols = 4.0;
+    let cols = 3.0;
     let gap = 14.0;
     let tw = (w - gap * (cols - 1.0)) / cols;
     let th = 118.0;
-    let (area, _) = ui.allocate_exact_size(Vec2::new(w, th * 2.0 + gap), Sense::hover());
+    let rows = (NAV.len() as f32 / cols).ceil();
+    let (area, _) = ui.allocate_exact_size(Vec2::new(w, th * rows + gap * (rows - 1.0)), Sense::hover());
     let p = ui.painter().clone();
     for (k, &c) in NAV.iter().enumerate() {
-        let col = (k % 4) as f32;
-        let row = (k / 4) as f32;
+        let col = (k % 3) as f32;
+        let row = (k / 3) as f32;
         let r = Rect::from_min_size(Pos2::new(area.left() + col * (tw + gap), area.top() + row * (th + gap)), Vec2::new(tw, th));
         let resp = ui.interact(r, ui.id().with(("tile", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let (title, icon, _) = cat_info(c);
@@ -1159,7 +1374,7 @@ fn tiles(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
         let sel: i64 = if c == Cat::Dupes {
             app.items.iter().enumerate().filter(|(i, it)| it.selected && d.set_of.contains_key(i) && !d.is_keeper(*i)).map(|(_, it)| it.size).sum()
         } else {
-            app.items.iter().filter(|i| i.cat == c && i.selected).map(|i| i.size).sum()
+            app.items.iter().filter(|i| on_page(i, c) && i.selected).map(|i| i.size).sum()
         };
         let hov = resp.hovered();
         p.rect_filled(r, Rounding::same(16.0), if hov { CARD_HI } else { CARD });
@@ -1182,6 +1397,35 @@ fn tiles(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
         if resp.clicked() {
             acts.push(A::Nav(Page::Cat(c)));
         }
+    }
+}
+
+/// Three plain steps, shown before the first scan.
+fn how_it_works(ui: &mut Ui) {
+    ui.label(egui::RichText::new("HOW IT WORKS").font(fsb(11.0)).color(MUTED));
+    ui.add_space(4.0);
+    let w = ui.available_width();
+    let gap = 14.0;
+    let tw = (w - gap * 2.0) / 3.0;
+    let (area, _) = ui.allocate_exact_size(Vec2::new(w, 96.0), Sense::hover());
+    let p = ui.painter().clone();
+    let steps = [
+        ("1", "Scan", "SpaceMaster looks through your drives. It only reads; nothing is changed."),
+        ("2", "Look and tick", "Each section explains what it found. Pure junk is ticked for you; your own files never are."),
+        ("3", "Check and clean", "A final list shows every item and what happens to it. Nothing is deleted until you press Clean."),
+    ];
+    for (k, (n, title, text)) in steps.iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(area.left() + k as f32 * (tw + gap), area.top()), Vec2::new(tw, 96.0));
+        p.rect_filled(r, Rounding::same(16.0), CARD);
+        p.rect_stroke(r, Rounding::same(16.0), Stroke::new(1.0, LINE));
+        let c = Pos2::new(r.left() + 30.0, r.top() + 30.0);
+        p.circle_filled(c, 15.0, alpha(ACCENT, 0.15));
+        p.text(c, Align2::CENTER_CENTER, *n, fb(15.0), ACCENT);
+        p.text(Pos2::new(r.left() + 56.0, r.top() + 30.0), Align2::LEFT_CENTER, *title, fsb(15.0), TEXT);
+        let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat { font_id: f(12.5), color: SUB, ..Default::default() });
+        job.wrap.max_width = r.width() - 36.0;
+        let g = ui.fonts(|f| f.layout_job(job));
+        p.galley(Pos2::new(r.left() + 18.0, r.top() + 54.0), g, SUB);
     }
 }
 
@@ -1259,7 +1503,7 @@ fn drives(ui: &mut Ui, app: &App, acts: &mut Vec<A>) {
 fn never_box(ui: &mut Ui) {
     card(ui, CARD, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(egui::RichText::new("\u{E83D}  What SpaceMaster will never do").font(fsb(15.0)).color(TEXT));
+        icon_label(ui, "\u{E83D}", ACCENT, egui::RichText::new("What SpaceMaster will never do").font(fsb(15.0)).color(TEXT));
         ui.add_space(6.0);
         let lines = [
             "Touch Windows system files, System32, WinSxS, drivers or the Windows Installer cache",
@@ -1358,7 +1602,10 @@ fn toolbar(ui: &mut Ui, c: Cat, view: &mut View, items: &[Item]) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Group").font(fsb(12.0)).color(DIM));
         let mut groups = vec![(GroupBy::None, "No groups"), (GroupBy::Safety, "Safety")];
-        if matches!(c, Cat::Large | Cat::Downloads | Cat::Leftovers) {
+        if matches!(c, Cat::Media | Cat::Large) {
+            groups.push((GroupBy::Smart, "Smart"));
+        }
+        if matches!(c, Cat::Large | Cat::Downloads | Cat::Leftovers | Cat::Media) {
             groups.push((GroupBy::Folder, "Folder"));
             groups.push((GroupBy::Type, "Type"));
             groups.push((GroupBy::Age, "Age"));
@@ -1373,7 +1620,7 @@ fn toolbar(ui: &mut Ui, c: Cat, view: &mut View, items: &[Item]) {
         }
         ui.add_space(14.0);
         ui.label(egui::RichText::new("Show").font(fsb(12.0)).color(DIM));
-        let present: HashSet<Safety> = items.iter().filter(|i| i.cat == c).map(|i| i.safety).collect();
+        let present: HashSet<Safety> = items.iter().filter(|i| on_page(i, c)).map(|i| i.safety).collect();
         let mut opts = vec![(None, "All")];
         for (s, l) in [(Safety::Safe, "Safe"), (Safety::Optional, "Optional"), (Safety::Review, "Your call"), (Safety::Locked, "Info only")] {
             if present.contains(&s) {
@@ -1396,12 +1643,13 @@ fn cat_page(ui: &mut Ui, c: Cat, items: &[Item], d: &Dups, view: &mut View, fold
         if c == Cat::Downloads {
             downloads_tabs(ui, items, view, acts);
         }
+        if c == Cat::Media {
+            media_tabs(ui, items, view);
+        }
         toolbar(ui, c, view, items);
-        let tab = if c == Cat::Downloads { view.tab } else { Tab::All };
-        let mut idx: Vec<usize> = (0..items.len())
-            .filter(|&i| items[i].cat == c && (tab == Tab::All || tab_of(&items[i]) == tab) && view.filter.map_or(true, |s| items[i].safety == s) && search_hit(&items[i], &view.search))
-            .collect();
+        let mut idx = page_items(items, c, view);
         sort_items(items, &mut idx, view);
+        bulk_row(ui, c, items, &idx, view, acts);
         let rows = build_rows(items, &idx, c, view, folded);
         if rows.is_empty() {
             empty_state(ui, if !scanned { "Run a scan from the Overview first." } else if !view.search.is_empty() || view.filter.is_some() { "Nothing matches the search or filter." } else { "Nothing found here. That's a good thing." });
@@ -1419,6 +1667,93 @@ fn cat_page(ui: &mut Ui, c: Cat, items: &[Item], d: &Dups, view: &mut View, fold
             });
         });
     });
+}
+
+/// A row of tabs with a size beside each name. Returns the one that was clicked.
+fn tab_strip(ui: &mut Ui, id: &str, tabs: &[(String, i64, bool)]) -> Option<usize> {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    let p = ui.painter().clone();
+    p.line_segment([Pos2::new(r.left(), r.bottom() - 1.0), Pos2::new(r.right(), r.bottom() - 1.0)], Stroke::new(1.0, LINE));
+    let mut x = r.left();
+    let mut clicked = None;
+    for (k, (label, size, on)) in tabs.iter().enumerate() {
+        let text = format!("{label}  {}", size_str(*size));
+        let w = text_w(ui, &text, fsb(13.5)) + 28.0;
+        let tr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(w, 42.0));
+        let resp = ui.interact(tr, ui.id().with((id, k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        if *on {
+            p.rect_filled(Rect::from_min_size(Pos2::new(tr.left() + 8.0, tr.bottom() - 3.0), Vec2::new(w - 16.0, 3.0)), Rounding::same(2.0), ACCENT);
+        } else if resp.hovered() {
+            p.rect_filled(tr.shrink(3.0), Rounding::same(8.0), CARD);
+        }
+        p.text(Pos2::new(tr.left() + 14.0, tr.center().y - 1.0), Align2::LEFT_CENTER, label, fsb(13.5), if *on { TEXT } else { MUTED });
+        p.text(Pos2::new(tr.right() - 14.0, tr.center().y - 1.0), Align2::RIGHT_CENTER, size_str(*size), f(12.0), if *on { ACCENT } else { DIM });
+        if resp.clicked() && !on {
+            clicked = Some(k);
+        }
+        x += w + 4.0;
+    }
+    ui.add_space(8.0);
+    clicked
+}
+
+/// Photos & media tabs: screenshots, recordings, videos, music, photos.
+fn media_tabs(ui: &mut Ui, items: &[Item], view: &mut View) {
+    let all: Vec<usize> = (0..items.len()).filter(|&i| on_page(&items[i], Cat::Media)).collect();
+    let tabs: Vec<(Option<Media>, String, i64, bool)> = MEDIA_TABS
+        .iter()
+        .filter_map(|(m, label)| {
+            let members: Vec<usize> = all.iter().copied().filter(|&i| m.map_or(true, |m| items[i].media == Some(m))).collect();
+            if members.is_empty() && m.is_some() {
+                return None;
+            }
+            Some((*m, label.to_string(), members.iter().map(|&i| items[i].size).sum(), view.mtab == *m))
+        })
+        .collect();
+    let strip: Vec<(String, i64, bool)> = tabs.iter().map(|t| (t.1.clone(), t.2, t.3)).collect();
+    if let Some(k) = tab_strip(ui, "mtab", &strip) {
+        media_tab_view(view, tabs[k].0);
+    }
+    let hint = match view.mtab {
+        Some(Media::Screenshot) => "Oldest first: screenshots you took long ago are usually safe to clear. Use \"Tick all shown\" once you're sure.",
+        Some(Media::Recording) => "Oldest first: recordings get big fast. Clear the ones you've finished with.",
+        Some(Media::Video) => "Your videos and movies, grouped by show or folder. SpaceMaster never ticks these for you: tick each one you want gone.",
+        Some(Media::Music) => "Your music, grouped by album folder. SpaceMaster never ticks these for you: tick each one you want gone.",
+        Some(Media::Photo) => "Your photos, grouped by folder. SpaceMaster never ticks these for you: tick each one you want gone.",
+        None => "Pick a tab to see one kind at a time. Your own photos, videos and music are never ticked for you.",
+    };
+    ui.label(egui::RichText::new(hint).font(f(12.5)).color(if view.mtab.map_or(false, |m| m.personal()) { OPT } else { MUTED }));
+    ui.add_space(6.0);
+}
+
+/// "Tick all shown" / "Untick all shown" for exactly what the page is showing right now.
+fn bulk_row(ui: &mut Ui, c: Cat, items: &[Item], idx: &[usize], view: &View, acts: &mut Vec<A>) {
+    if c == Cat::Dupes || idx.is_empty() {
+        return;
+    }
+    let tickable: Vec<usize> = idx.iter().copied().filter(|&i| items[i].selectable() && !items[i].bulk_skip).collect();
+    let personal = idx.iter().filter(|&&i| items[i].selectable() && items[i].bulk_skip).count();
+    let ticked: Vec<usize> = idx.iter().copied().filter(|&i| items[i].selected).collect();
+    let tick_size: i64 = tickable.iter().map(|&i| items[i].size).sum();
+    ui.horizontal(|ui| {
+        let what = if c == Cat::Media { view.mtab.map_or("on this tab", |_| "on this tab") } else { "on this page" };
+        if !tickable.is_empty() {
+            let all_on = tickable.iter().all(|&i| items[i].selected);
+            if button(ui, &format!("Tick all shown  ·  {} · {}", tickable.len(), size_str(tick_size)), Some("\u{E73A}"), B::Ghost, !all_on)
+                .on_hover_text(format!("Ticks every item listed {what} right now (search and filters apply). Your own photos, videos and music are left for you to tick one by one."))
+                .clicked()
+            {
+                acts.push(A::Set(tickable.clone(), true));
+            }
+        }
+        if button(ui, &format!("Untick all shown  ·  {}", ticked.len()), Some("\u{E739}"), B::Ghost, !ticked.is_empty()).clicked() {
+            acts.push(A::Set(ticked.clone(), false));
+        }
+        if personal > 0 {
+            icon_label(ui, "\u{E72E}", MUTED, egui::RichText::new(format!("{} personal {} here: tick them yourself if you want them gone", personal, if personal == 1 { "file" } else { "files" })).font(f(12.5)).color(MUTED));
+        }
+    });
+    ui.add_space(6.0);
 }
 
 /// Tabs that split Downloads into archives, installers, media, folders and the rest.
@@ -1502,6 +1837,7 @@ fn build_rows(items: &[Item], idx: &[usize], c: Cat, view: &View, folded: &HashS
                 let (k, r, c) = extract_group(it);
                 (k.to_string(), r, c)
             }
+            GroupBy::Smart => (if it.group_hint.is_empty() { if it.kind.is_empty() { "Other".to_string() } else { it.kind.clone() } } else { it.group_hint.clone() }, 9, ACCENT2),
             GroupBy::None => unreachable!(),
         };
         match groups.iter_mut().find(|g| g.0.eq_ignore_ascii_case(&key)) {
@@ -1559,7 +1895,8 @@ fn group_header(ui: &mut Ui, key: &str, title: &str, sub: &str, size: i64, membe
     text_line(ui, &p, Pos2::new(box_r.left() + 48.0, box_r.top() + 22.0), Align2::LEFT_CENTER, title, fsb(15.0), TEXT, box_r.width() - right_w - 60.0);
     text_line(ui, &p, Pos2::new(box_r.left() + 48.0, box_r.top() + 44.0), Align2::LEFT_CENTER, sub, f(12.5), MUTED, box_r.width() - right_w - 60.0);
     p.text(Pos2::new(box_r.right() - 20.0, box_r.center().y), Align2::RIGHT_CENTER, if size > 0 { size_str(size) } else { "—".into() }, fsb(15.0), if size > 0 { TEXT } else { DIM });
-    let selectable: Vec<usize> = members.iter().copied().filter(|&i| items[i].selectable()).collect();
+    // bulk buttons never tick your own photos, videos and music
+    let selectable: Vec<usize> = members.iter().copied().filter(|&i| items[i].selectable() && !items[i].bulk_skip).collect();
     if !selectable.is_empty() {
         let all = selectable.iter().all(|&i| items[i].selected);
         let label = if all { "Clear group" } else { "Select group" };
@@ -1973,44 +2310,99 @@ fn copy_row(ui: &mut Ui, items: &[Item], d: &Dups, id: u32, i: usize, acts: &mut
 fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
     let rv = app.review.as_mut().expect("review");
     let items = &app.items;
-    let keepers_sel: Vec<usize> = (0..items.len()).filter(|&i| items[i].selected && d.is_keeper(i)).collect();
-    // n/size = what will really be cleaned (ticked here); `by` = every section, ticked or not.
-    let (n, size, _) = sel_totals(items, d, rv.permanent, rv.include_keepers, &rv.off);
-    let (total_n, _, by) = sel_totals(items, d, rv.permanent, rv.include_keepers, &HashSet::new());
-    let needs_admin = items.iter().filter(|i| i.selected && i.admin && !app.admin).count();
-    let has_personal = items.iter().any(|i| i.selected && i.act == Act::Personal);
-    let has_dism = items.iter().any(|i| i.selected && i.act == Act::Dism);
-    egui::Frame::none().inner_margin(egui::Margin { left: 36.0, right: 30.0, top: 28.0, bottom: 20.0 }).show(ui, |ui| {
-        ui.label(egui::RichText::new("LAST CHECK").font(fsb(11.0)).color(ACCENT));
-        ui.label(egui::RichText::new(format!("{}  ·  {}", plural(n, "item", "items"), size_str(size))).font(fb(30.0)).color(TEXT));
-        ui.label(
-            egui::RichText::new(if n < total_n {
-                format!("{} of {} items ticked. Untick anything you want to keep; only ticked items are cleaned. Nothing has been touched yet.", n, total_n)
-            } else {
-                "This is everything that will happen, grouped by what happens to it. Untick anything you want to keep. Nothing has been touched yet.".to_string()
-            })
-            .font(f(14.0))
-            .color(SUB),
-        );
-        ui.add_space(12.0);
-        // choices
-        if has_personal {
-            card(ui, CARD, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Your own files (downloads, large files, leftovers):").font(fsb(13.5)).color(TEXT));
-                    if button(ui, "Move to the Recycle Bin (recommended)", Some("\u{E74D}"), B::Chip(!rv.permanent), true).clicked() {
-                        rv.permanent = false;
-                    }
-                    if button(ui, "Delete for good", Some("\u{E7BA}"), B::Chip(rv.permanent), true).clicked() {
-                        rv.permanent = true;
-                    }
-                });
-                if rv.permanent {
-                    ui.label(egui::RichText::new("These files will not go to the Recycle Bin and cannot be restored.").font(f(12.5)).color(DANGER));
+    let listed: Vec<usize> = (0..items.len()).filter(|&i| rv.listed(items, d, i)).collect();
+    let keepers_sel: Vec<usize> = (0..items.len()).filter(|&i| items[i].selected && d.is_keeper(i) && rv.scope.as_ref().map_or(true, |s| s.contains(&i))).collect();
+    let personal: Vec<usize> = listed.iter().copied().filter(|&i| is_personal(&items[i]) && !rv.off.contains(&i)).collect();
+    // n/size = what will really be cleaned; `by` = every section on the list, ticked or not.
+    let (n, size, _) = sel_totals(items, rv.permanent, &|i| rv.cleans(items, d, i));
+    let (total_n, _, by) = sel_totals(items, rv.permanent, &|i| rv.listed(items, d, i));
+    let needs_admin = listed.iter().filter(|&&i| items[i].admin && !app.admin).count();
+    let has_personal_files = listed.iter().any(|&i| items[i].act == Act::Personal);
+    let has_dism = listed.iter().any(|&i| items[i].act == Act::Dism);
+    let (bin_bytes, bin_count) = win::query_recycle_bin();
+    egui::Frame::none().inner_margin(egui::Margin { left: 36.0, right: 30.0, top: 24.0, bottom: 18.0 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("FINAL CHECK").font(fsb(11.0)).color(ACCENT));
+            if rv.scope.is_some() {
+                ui.label(egui::RichText::new("·  only the page you were on").font(fsb(11.0)).color(MUTED));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("{}  ·  {}", plural(n, "item", "items"), size_str(size))).font(fb(30.0)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let all: Vec<usize> = listed.clone();
+                if button(ui, "Untick all", Some("\u{E739}"), B::Ghost, rv.off.len() < all.len()).clicked() {
+                    acts.push(A::ReviewSet(all.clone(), false));
+                }
+                if button(ui, "Tick all", Some("\u{E73A}"), B::Ghost, !rv.off.is_empty()).clicked() {
+                    acts.push(A::ReviewSet(all, true));
                 }
             });
-            ui.add_space(8.0);
+        });
+        ui.label(
+            egui::RichText::new(if n < total_n {
+                format!("{} of {} items will be cleaned. Click any row to tick or untick it; only ticked items are cleaned. Nothing has been touched yet.", n, total_n)
+            } else {
+                "This is everything that will happen, grouped by what happens to it. Click any row to untick it and keep it. Nothing has been touched yet.".to_string()
+            })
+            .font(f(13.5))
+            .color(SUB),
+        );
+        ui.add_space(8.0);
+        // what happens to your own files, and the Recycle Bin
+        if has_personal_files || bin_count > 0 {
+            card(ui, CARD, |ui| {
+                ui.set_width(ui.available_width());
+                if has_personal_files {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Your own files:").font(fsb(13.5)).color(TEXT));
+                        if button(ui, "Move to the Recycle Bin", Some("\u{E74D}"), B::Chip(!rv.permanent), true).clicked() {
+                            rv.permanent = false;
+                        }
+                        if button(ui, "Delete for good", Some("\u{E7BA}"), B::Chip(rv.permanent), true).clicked() {
+                            rv.permanent = true;
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let label = if bin_count > 0 {
+                        format!("Empty the Recycle Bin when done (it already holds {}, {})", plural(bin_count as usize, "item", "items"), size_str(bin_bytes))
+                    } else {
+                        "Empty the Recycle Bin when done".to_string()
+                    };
+                    ui.checkbox(&mut rv.empty_bin, egui::RichText::new(label).font(f(13.0)).color(TEXT));
+                });
+                if rv.empty_bin && (has_personal_files || bin_count > 0) {
+                    ui.label(
+                        egui::RichText::new("Emptying the bin frees the space now, but nothing in it (from this clean or from before) can be restored afterwards.")
+                            .font(f(12.5))
+                            .color(OPT),
+                    );
+                } else if rv.permanent {
+                    ui.label(egui::RichText::new("Your files skip the Recycle Bin and cannot be restored.").font(f(12.5)).color(DANGER));
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if !personal.is_empty() {
+            card(ui, alpha(DANGER, 0.06), |ui| {
+                ui.set_width(ui.available_width());
+                let size: i64 = personal.iter().map(|&i| items[i].size).sum();
+                icon_label(
+                    ui,
+                    "\u{E7BA}",
+                    DANGER,
+                    egui::RichText::new(format!(
+                        "You ticked {} of your own photos, videos or music ({}). They stay unless you confirm here.",
+                        personal.len(),
+                        size_str(size)
+                    ))
+                    .font(fsb(13.5))
+                    .color(DANGER),
+                );
+                ui.checkbox(&mut rv.personal_ok, egui::RichText::new("Yes, I really want these personal files gone").font(f(13.0)).color(TEXT));
+            });
+            ui.add_space(6.0);
         }
         let mut warns: Vec<(Color32, String)> = Vec::new();
         if needs_admin > 0 {
@@ -2022,16 +2414,19 @@ fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
         for (c, w) in &warns {
             card(ui, alpha(*c, 0.06), |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(format!("\u{E7BA}  {w}")).font(f(13.0)).color(*c));
+                icon_label(ui, "\u{E7BA}", *c, egui::RichText::new(w.as_str()).font(f(13.0)).color(*c));
             });
             ui.add_space(6.0);
         }
         if !keepers_sel.is_empty() {
             card(ui, alpha(OPT, 0.07), |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
+                icon_label(
+                    ui,
+                    "\u{E7BA}",
+                    OPT,
                     egui::RichText::new(format!(
-                        "\u{E7BA}  You also ticked {} marked as the copy to KEEP. Unless you allow it below, {} skipped so one copy of every duplicate stays.",
+                        "You also ticked {} marked as the copy to KEEP. Unless you allow it, {} skipped so one copy of every duplicate stays.",
                         plural(keepers_sel.len(), "file", "files"),
                         if keepers_sel.len() == 1 { "it is" } else { "they are" }
                     ))
@@ -2042,55 +2437,54 @@ fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
             });
             ui.add_space(6.0);
         }
-        // footer first so it's always visible
-        let footer_h = 64.0;
+        let footer_h = 60.0;
         let list_h = (ui.available_height() - footer_h).max(120.0);
         ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).max_height(list_h).show(ui, |ui| {
                 for (o, _, c) in &by {
                     let col = outcome_color(*o);
-                    let mut list: Vec<usize> = (0..items.len())
-                        .filter(|&i| items[i].selected && (rv.include_keepers || !d.is_keeper(i)) && items[i].outcome(rv.permanent) == *o)
-                        .collect();
+                    let mut list: Vec<usize> = listed.iter().copied().filter(|&i| items[i].outcome(rv.permanent) == *o).collect();
                     list.sort_by_key(|&i| std::cmp::Reverse(items[i].size));
-                    let on: Vec<usize> = list.iter().copied().filter(|i| !rv.off.contains(i)).collect();
+                    let on: Vec<usize> = list.iter().copied().filter(|&i| rv.cleans(items, d, i)).collect();
+                    let ticked: Vec<usize> = list.iter().copied().filter(|i| !rv.off.contains(i)).collect();
                     let on_size: i64 = on.iter().map(|&i| items[i].size).sum();
                     ui.add_space(6.0);
                     // section header: one tick for the whole section
                     let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-                    let hresp = hresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if on.is_empty() { "Tick everything in this section" } else { "Untick everything in this section" });
+                    let hresp = hresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if ticked.is_empty() { "Tick everything in this section" } else { "Untick everything in this section" });
                     let p = ui.painter().clone();
-                    let all_on = on.len() == list.len();
+                    let all_on = ticked.len() == list.len();
                     let bc = Pos2::new(hr.left() + 12.0, hr.center().y);
-                    if !on.is_empty() && !all_on {
-                        // partly ticked: an outlined box with a dash
+                    if !ticked.is_empty() && !all_on {
                         check_box(&p, bc, false, true, hresp.hovered());
                         p.rect_filled(Rect::from_center_size(bc, Vec2::new(10.0, 2.5)), Rounding::same(1.0), ACCENT);
                     } else {
                         check_box(&p, bc, all_on, true, hresp.hovered());
                     }
                     p.rect_filled(Rect::from_min_size(Pos2::new(hr.left() + 32.0, hr.center().y - 10.0), Vec2::new(4.0, 20.0)), Rounding::same(2.0), col);
-                    let t = p.text(Pos2::new(hr.left() + 44.0, hr.center().y), Align2::LEFT_CENTER, outcome_title(*o), fsb(15.0), TEXT);
-                    let count = if on.len() == *c { format!("{}  ·  {}", plural(*c, "item", "items"), size_str(on_size)) } else { format!("{} of {} ticked  ·  {}", on.len(), c, size_str(on_size)) };
+                    let title = if *o == Outcome::Recycle && rv.empty_bin { "Removed: sent to the Recycle Bin, which is emptied at the end" } else { outcome_title(*o) };
+                    let t = p.text(Pos2::new(hr.left() + 44.0, hr.center().y), Align2::LEFT_CENTER, title, fsb(15.0), TEXT);
+                    let count = if on.len() == *c { format!("{}  ·  {}", plural(*c, "item", "items"), size_str(on_size)) } else { format!("{} of {} will be cleaned  ·  {}", on.len(), c, size_str(on_size)) };
                     p.text(Pos2::new(t.right() + 12.0, hr.center().y), Align2::LEFT_CENTER, count, f(13.0), col);
                     if hresp.clicked() {
-                        acts.push(A::ReviewSet(list.clone(), on.is_empty()));
+                        acts.push(A::ReviewSet(list.clone(), ticked.is_empty()));
                     }
                     ui.add_space(2.0);
                     for i in list {
-                        review_row(ui, &items[i], i, !rv.off.contains(&i), col, acts);
+                        let held = is_personal(&items[i]) && !rv.personal_ok && !rv.off.contains(&i);
+                        review_row(ui, &items[i], i, !rv.off.contains(&i), held, col, acts);
                     }
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if button(ui, "Back to the list", Some("\u{E72B}"), B::Ghost, true).clicked() {
                 acts.push(A::Back);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = format!("Clean {} now  ·  {}", plural(n, "item", "items"), size_str(size));
-                if button(ui, &label, Some("\u{E74D}"), if rv.permanent { B::Danger } else { B::Primary }, n > 0).clicked() {
+                if button(ui, &label, Some("\u{E74D}"), if rv.permanent || (rv.empty_bin && has_personal_files) { B::Danger } else { B::Primary }, n > 0).clicked() {
                     acts.push(A::Clean);
                 }
             });
@@ -2098,7 +2492,8 @@ fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
     });
 }
 
-fn review_row(ui: &mut Ui, it: &Item, idx: usize, on: bool, col: Color32, acts: &mut Vec<A>) {
+/// `held`: ticked, but a personal file waiting for the confirmation box.
+fn review_row(ui: &mut Ui, it: &Item, idx: usize, on: bool, held: bool, col: Color32, acts: &mut Vec<A>) {
     let lines = it.paths.len().clamp(1, 3) as f32 + if it.paths.len() > 3 { 1.0 } else { 0.0 };
     let h = 34.0 + lines * 17.0;
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
@@ -2117,6 +2512,8 @@ fn review_row(ui: &mut Ui, it: &Item, idx: usize, on: bool, col: Color32, acts: 
     let tr = text_line(ui, &p, Pos2::new(x, row.top() + 18.0), Align2::LEFT_CENTER, &it.title, fsb(13.5), tc, tw);
     if !on {
         p.text(Pos2::new(tr.right() + 10.0, row.top() + 18.0), Align2::LEFT_CENTER, "kept · won't be cleaned", f(12.0), OPT);
+    } else if held {
+        p.text(Pos2::new(tr.right() + 10.0, row.top() + 18.0), Align2::LEFT_CENTER, "personal file · needs your confirmation above", f(12.0), DANGER);
     }
     let mut y = row.top() + 37.0;
     let paths: Vec<String> = if it.paths.is_empty() { vec![it.main_path().to_string()] } else { it.paths.iter().take(3).cloned().collect() };
@@ -2290,7 +2687,9 @@ fn done_page(ui: &mut Ui, dn: &DoneState, acts: &mut Vec<A>) {
         if dn.res.compressed > 0 {
             parts.push(format!("Compacted conversations by {}.", size_str(dn.res.compressed)));
         }
-        if dn.res.recycled > 0 {
+        if dn.res.emptied > 0 {
+            parts.push(format!("Emptied the Recycle Bin: {} freed for good.", size_str(dn.res.emptied)));
+        } else if dn.res.recycled > 0 {
             parts.push(format!("{} is in the Recycle Bin: empty it to get that space back.", size_str(dn.res.recycled)));
         }
         if dn.res.skipped > 0 {

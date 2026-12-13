@@ -52,10 +52,10 @@ pub fn scan(prog: Arc<Progress>, skip: &HashSet<String>) -> ScanOutput {
     });
     let rules_secs = t1.elapsed().as_secs_f64();
     let mut ids: HashMap<String, (u32, bool)> = HashMap::new();
-    for f in cands.large.iter().chain(cands.downloads.iter()).filter(|f| f.dup != 0) {
+    for f in cands.large.iter().chain(cands.downloads.iter()).chain(cands.media.iter()).filter(|f| f.dup != 0) {
         ids.insert(f.path.to_lowercase(), (f.dup, f.dup_full));
     }
-    for it in items.iter_mut().filter(|i| matches!(i.cat, Cat::Large | Cat::Downloads) && i.act == Act::Personal && i.paths.len() == 1) {
+    for it in items.iter_mut().filter(|i| matches!(i.cat, Cat::Large | Cat::Downloads | Cat::Media) && i.act == Act::Personal && i.paths.len() == 1) {
         if let Some(&(d, full)) = ids.get(&it.paths[0].to_lowercase()) {
             it.dup = d;
             it.dup_full = full;
@@ -187,10 +187,13 @@ pub struct CleanResult {
     pub recycled: i64,
     pub compressed: i64,
     pub skipped: i64,
+    /// Space freed by emptying the Recycle Bin at the end (0 when that option was off).
+    pub emptied: i64,
     pub log: Vec<String>,
 }
 
-pub fn clean(sel: &[Item], permanent_personal: bool, progress: &dyn Fn(usize, &str), cancel: &AtomicBool) -> CleanResult {
+/// `empty_bin`: when everything is done, empty the Recycle Bin (it then holds what this clean sent there, plus anything that was in it before).
+pub fn clean(sel: &[Item], permanent_personal: bool, empty_bin: bool, progress: &dyn Fn(usize, &str), cancel: &AtomicBool) -> CleanResult {
     let mut res = CleanResult::default();
     let mut recycle: Vec<String> = Vec::new();
     let mut recycle_bytes = 0i64;
@@ -308,11 +311,23 @@ pub fn clean(sel: &[Item], permanent_personal: bool, progress: &dyn Fn(usize, &s
         let gone = recycle.iter().filter(|p| !win::exists(p)).count();
         res.recycled = if gone == recycle.len() { recycle_bytes } else { (recycle_bytes as f64 * gone as f64 / recycle.len() as f64) as i64 };
         res.log.push(format!(
-            "Moved {} of {} items to the Recycle Bin ({}). Space comes back when you empty it.",
+            "Moved {} of {} items to the Recycle Bin ({}).",
             gone,
             recycle.len(),
             size_str(res.recycled)
         ));
+    }
+    if empty_bin && !cancel.load(Ordering::Relaxed) {
+        let (bytes, count) = win::query_recycle_bin();
+        if count > 0 {
+            progress(sel.len(), "Emptying the Recycle Bin");
+            if win::empty_recycle_bin() {
+                res.emptied = bytes;
+                res.log.push(format!("Emptied the Recycle Bin: {} items, {} freed for good.", count, size_str(bytes)));
+            } else {
+                res.log.push("Windows could not empty the Recycle Bin right now; you can empty it yourself from the Desktop.".into());
+            }
+        }
     }
     res
 }
@@ -387,6 +402,23 @@ pub fn report(file: &str, skip: &HashSet<String>) {
         let tot: i64 = l.iter().filter(|i| i.selectable()).map(|i| i.size).sum();
         let sel: i64 = l.iter().filter(|i| i.selected).map(|i| i.size).sum();
         s += &format!("\n== {:?}: {} items, cleanable {}, pre-selected {}\n", c, l.len(), size_str(tot), size_str(sel));
+        if c == Cat::Media {
+            for m in [crate::media::Media::Screenshot, crate::media::Media::Recording, crate::media::Media::Video, crate::media::Media::Music, crate::media::Media::Photo] {
+                let k: Vec<&&Item> = l.iter().filter(|i| i.media == Some(m)).collect();
+                s += &format!("   {:<18} {:>5} files  {}\n", m.tab_name(), k.len(), size_str(k.iter().map(|i| i.size).sum()));
+                let mut folders: HashMap<String, (usize, i64)> = HashMap::new();
+                for i in &k {
+                    let e = folders.entry(win::parent(&i.paths[0]).to_string()).or_default();
+                    e.0 += 1;
+                    e.1 += i.size;
+                }
+                let mut fl: Vec<_> = folders.into_iter().collect();
+                fl.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+                for (f, (n, sz)) in fl.iter().take(8) {
+                    s += &format!("      {:>5}  {:>9}  {}\n", n, size_str(*sz), f);
+                }
+            }
+        }
         let mut l = l;
         if c == Cat::Dupes {
             l.sort_by(|a, b| a.dup.cmp(&b.dup).then(b.write.cmp(&a.write)));
@@ -399,7 +431,11 @@ pub fn report(file: &str, skip: &HashSet<String>) {
                 break;
             }
             let dup = if it.dup != 0 { format!(" [set {}{}]", it.dup, if it.dup_full { ", byte-for-byte" } else { ", 16-point" }) } else { String::new() };
-            s += &format!("  [{}] {:<12} {:>10}  {}{}\n", if it.selected { "x" } else { " " }, it.badge(), it.size_text(), it.title, dup);
+            let kind = match it.media {
+                Some(m) => format!("  <{} · {}{}>", m.tab_name(), it.kind, if it.bulk_skip { " · hand-pick only" } else { "" }),
+                None => String::new(),
+            };
+            s += &format!("  [{}] {:<12} {:>10}  {}{}{}\n", if it.selected { "x" } else { " " }, it.badge(), it.size_text(), it.title, dup, kind);
             if !it.note.is_empty() {
                 s += &format!("        note: {}\n", it.note);
             }
@@ -503,6 +539,23 @@ pub fn self_test(sandbox: &str, log_file: &str) -> bool {
     ] {
         let r = guard::check_cache_root(&ok);
         check(r.is_none() || r == Some("is a link to another location"), &format!("gate allows: {ok}  [{}]", r.unwrap_or("ok")));
+    }
+
+    // 2b. Knowing what a media file is (pure path rules, nothing touched).
+    {
+        use crate::media::{classify, Media};
+        let k = |p: &str, size: i64| classify(p, size).map(|c| (c.media, c.label, c.group));
+        let gb = 1024 * 1024 * 1024;
+        check(k("C:\\Users\\A\\Pictures\\Screenshots\\Screenshot 2025-01-01 101010.png", 900_000).map(|x| x.0) == Some(Media::Screenshot), "media: a screenshot is a screenshot");
+        check(k("C:\\Users\\A\\Videos\\Captures\\Game 2025-01-01 10-10-10.png", 900_000).map(|x| x.0) == Some(Media::Screenshot), "media: a Game Bar capture picture is a screenshot");
+        check(k("C:\\Users\\A\\Videos\\2024-05-01 18-22-10.mkv", 300_000_000).map(|x| x.0) == Some(Media::Recording), "media: an OBS recording is a recording");
+        check(k("C:\\Users\\A\\Videos\\Game\\Game 2024.05.01 - 18.22.10.03.DVR.mp4", 300_000_000).map(|x| x.0) == Some(Media::Recording), "media: an NVIDIA clip is a recording");
+        check(k("D:\\Shows\\The.Show.S02E05.1080p.WEB.mkv", gb).map(|x| (x.0, x.2)) == Some((Media::Video, "The Show".to_string())), "media: a TV episode is grouped under its show");
+        check(k("C:\\Users\\A\\Videos\\Some Film (2020).mkv", 2 * gb).map(|x| (x.0, x.1)) == Some((Media::Video, "Movie")), "media: a big video is a movie");
+        check(k("C:\\Users\\A\\Music\\Album\\01 Song.mp3", 6_000_000).map(|x| (x.0, x.2)) == Some((Media::Music, "Album".to_string())), "media: a song is grouped under its album folder");
+        check(k("C:\\Users\\A\\Pictures\\Trip\\IMG_1234.jpg", 3_000_000).map(|x| (x.0, x.1)) == Some((Media::Photo, "Photo from a phone or camera")), "media: a phone photo is a personal photo");
+        check(k("C:\\Users\\A\\Documents\\report.pdf", 3_000_000).is_none(), "media: a document is not media");
+        check(Media::Photo.personal() && Media::Video.personal() && Media::Music.personal() && !Media::Screenshot.personal() && !Media::Recording.personal(), "media: photos, videos and music are personal; screenshots and recordings are not");
     }
 
     // 3. Real deletes, inside the sandbox only.
@@ -734,7 +787,7 @@ pub fn self_test(sandbox: &str, log_file: &str) -> bool {
             mk("evil2", Act::Personal, Safety::Review, "C:\\Windows\\explorer.exe"),
             mk("locked", Act::Info, Safety::Locked, &precious),
         ];
-        let cr = clean(&sel, false, &|_, _| {}, &AtomicBool::new(false));
+        let cr = clean(&sel, false, false, &|_, _| {}, &AtomicBool::new(false));
         ck(!win::exists(&format!("{c2}\\data_1")) && win::dir_exists(&c2), "executor: cache emptied, folder kept");
         ck(!win::exists(&nm) && win::exists(&format!("{sandbox}\\proj\\package.json")), "executor: build folder removed, project file kept");
         ck(!win::exists(&dl) && cr.recycled > 0, "executor: personal file went to the Recycle Bin");

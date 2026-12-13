@@ -31,12 +31,23 @@ On the overview, click a drive to include it in the scan or skip it (the choice 
 - **AI and dev tools:** pip, npm, Yarn, uv, NuGet, Gradle, Playwright caches; ComfyUI temp previews; `node_modules`, Unity, Unreal and Rust build folders of projects you haven't touched in 30+ days; and **lossless compaction of Claude Code and Codex conversations** (Windows' own NTFS compression: every message stays, about 60% less disk). Models, outputs and chats are kept.
 - **Downloads:** sorted into tabs (Archives, Installers, Videos/music/pictures, Folders, Other). Installers for programs that are already installed (same or newer version) are pre-selected. Repeat downloads and unfinished downloads are flagged.
 - **Zips vs. their contents:** SpaceMaster reads each zip's file list (it never unpacks anything) and tells you whether the files are already extracted next to it with the same sizes, so the zip is only a spare copy.
+- **Photos & media:** screenshots, screen and game recordings, videos and movies, music and photos from your Pictures, Videos, Music and Desktop folders, each in its own tab. Screenshots and recordings list oldest first (you're probably done with those). Movies and TV episodes are grouped by show, songs by album, photos by folder. Your own photos, videos and music are **never ticked for you**, not even by "tick all" buttons, and the final check asks once more before they go. Pictures and sounds that belong to apps, games or code projects are left out.
 - **Large files:** the biggest files outside Windows and installed programs, groupable by folder, type, age or "extracted?".
 - **Duplicates:** files with identical content, confirmed by reading them (byte for byte up to 64 MB, 16 sample points above). Hard links aren't counted. Every set keeps one copy: newest modified (default), oldest, shortest path, or the one you pick. One click selects every extra copy.
 - **Leftovers:** folders that uninstalled games and apps left behind.
 
 ![Duplicates](docs/screenshots/duplicates.png)
 ![Archives](docs/screenshots/archives.png)
+
+## Easy to use
+
+- Three steps: **Scan**, look through the sections (pure junk is already ticked), then **Review & clean**.
+- Every page has **Tick all shown / Untick all shown**, and **Clean this page** (or tab) cleans only what you're looking at; **Review everything** takes everything you ticked.
+- The **final check** lists every item with its full path, grouped by what happens to it. Click any row (or a whole section) to untick it and keep it; **Tick all / Untick all** are there too.
+- **Empty the Recycle Bin when done** is on by default, so the space comes back straight away; untick it on the final check to keep things restorable.
+- While scanning, every drive gets its own progress bar that fills as that drive is looked through and turns green when it's done.
+
+![Photos & media](docs/screenshots/media.png)
 
 ## Safety
 

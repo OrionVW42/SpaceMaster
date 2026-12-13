@@ -6,6 +6,7 @@
 use crate::guard::{self, Filter};
 use crate::scan::{FileHit, ScanResult, Where};
 use crate::win::{self, eq_ic, join, leaf, parent, size_str, under};
+use crate::media::{self, Media};
 use crate::zip::{self, ZipCheck, ZipState};
 use regex_lite::Regex;
 use std::collections::{HashMap, HashSet};
@@ -40,11 +41,12 @@ pub enum Cat {
     Games,
     Ai,
     Downloads,
+    Media,
     Large,
     Dupes,
     Leftovers,
 }
-pub const CATS: [Cat; 8] = [Cat::System, Cat::Apps, Cat::Games, Cat::Ai, Cat::Downloads, Cat::Large, Cat::Dupes, Cat::Leftovers];
+pub const CATS: [Cat; 9] = [Cat::System, Cat::Apps, Cat::Games, Cat::Ai, Cat::Downloads, Cat::Media, Cat::Large, Cat::Dupes, Cat::Leftovers];
 
 #[derive(Clone)]
 pub struct Item {
@@ -74,6 +76,10 @@ pub struct Item {
     pub bulk_skip: bool,
     /// For archives: is a copy of the contents already extracted on disk?
     pub zip: Option<ZipCheck>,
+    /// Pictures, videos and sounds: what kind (screenshot, recording, movie, song, photo).
+    pub media: Option<Media>,
+    /// The heading this file is grouped under in the Smart grouping (a show, an album folder, "Movies"...).
+    pub group_hint: String,
 }
 
 impl Item {
@@ -103,6 +109,8 @@ impl Item {
             selected: false,
             bulk_skip: false,
             zip: None,
+            media: None,
+            group_hint: String::new(),
         }
     }
     pub fn selectable(&self) -> bool {
@@ -427,6 +435,7 @@ pub fn build(r: &ScanResult, progs: &[Prog], status: &(dyn Fn(&str) + Sync)) -> 
         bd.items.extend(p);
     }
     bd.step("large files", Builder::large); // after the caches: files inside a listed cache are not repeated here
+    bd.step("photos and media", Builder::media);
     bd.step("leftovers", Builder::leftovers);
     bd.items
 }
@@ -499,7 +508,39 @@ fn file_item(b: &guard::Base, cat: Cat, f: &FileHit) -> Item {
             it.note = note;
         }
     }
+    // Pictures, videos and sounds: say what they are, and protect your keepsakes from bulk buttons.
+    if it.selectable() {
+        if let Some(c) = media::classify(&f.path, f.size) {
+            it.media = Some(c.media);
+            it.kind = c.label.into();
+            it.group_hint = c.group;
+            match c.media {
+                Media::Screenshot => {
+                    it.detail = "A screenshot. Usually safe to clear once you're done with it; it goes to the Recycle Bin.".into();
+                }
+                Media::Recording => {
+                    it.detail = "A screen or game recording. Recordings get big fast; clear the ones you've finished with.".into();
+                }
+                _ => {
+                    it.bulk_skip = true;
+                    it.detail = "Your own file. SpaceMaster never ticks it for you: tick it yourself if you really want it gone.".into();
+                    if it.note.is_empty() {
+                        it.note = match c.media {
+                            Media::Photo => "Personal picture: kept unless you tick it yourself".into(),
+                            Media::Music => "Music: kept unless you tick it yourself".into(),
+                            _ => format!("{}: kept unless you tick it yourself", c.label),
+                        };
+                    }
+                }
+            }
+        }
+    }
     it
+}
+
+/// Pictures, videos and songs found in the library folders (Pictures, Videos, Music, Desktop, OneDrive).
+pub fn media_item(b: &guard::Base, f: &FileHit) -> Item {
+    file_item(b, Cat::Media, f)
 }
 
 /// Looks inside an archive (read-only) and says whether its files already sit extracted next to it.
@@ -1291,6 +1332,14 @@ impl<'a> Builder<'a> {
             }
             out.push(file_item(&self.b, Cat::Large, f));
         }
+        self.items.extend(out);
+    }
+
+    /// Every picture, video and sound in the library folders. Biggest first, capped so a huge photo library stays quick.
+    fn media(&mut self) {
+        let mut files: Vec<&FileHit> = self.r.media.iter().collect();
+        files.sort_by(|a, b| b.size.cmp(&a.size));
+        let out: Vec<Item> = files.into_iter().take(40_000).map(|f| media_item(&self.b, f)).collect();
         self.items.extend(out);
     }
 
