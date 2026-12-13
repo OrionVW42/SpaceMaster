@@ -156,6 +156,7 @@ pub struct App {
     frames: u32,
     flash: Option<(String, f64)>,
     demo: bool,
+    skip: HashSet<String>,
     up: Arc<Mutex<update::Status>>,
     auto_update: bool,
 }
@@ -176,6 +177,7 @@ enum A {
     Reveal(String),
     Admin,
     Extras(Option<u32>),
+    ToggleDrive(String),
     CheckUpdate,
     RestartUpdate,
     SetAuto(bool),
@@ -235,6 +237,7 @@ impl App {
             frames: 0,
             flash: None,
             demo,
+            skip: if demo { ["D:\\".to_string()].into_iter().collect() } else { update::skipped_drives() },
             up: Arc::new(Mutex::new(update::Status::Idle)),
             auto_update: update::auto_update(),
         };
@@ -299,11 +302,16 @@ impl App {
         if self.scanning.is_some() || self.cleaning.is_some() {
             return;
         }
+        if !self.drives.is_empty() && self.drives.iter().all(|d| self.skip.contains(&d.root.to_uppercase())) {
+            self.flash = Some(("Every drive is set to Skip: tick at least one drive to scan.".into(), 0.0));
+            return;
+        }
+        let skip = self.skip.clone();
         let prog = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
         let p = prog.clone();
         std::thread::spawn(move || {
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine::scan(p)))
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine::scan(p, &skip)))
                 .unwrap_or(ScanOutput { items: Vec::new(), files_seen: 0, bytes_seen: 0, seconds: 0.0, timing: "the scan hit a problem and stopped".into() });
             let _ = tx.send(out);
         });
@@ -424,6 +432,14 @@ impl App {
                         if win::shell_open("runas", &exe.to_string_lossy(), "") {
                             std::process::exit(0);
                         }
+                    }
+                }
+                A::ToggleDrive(root) => {
+                    if !self.skip.remove(&root) {
+                        self.skip.insert(root);
+                    }
+                    if !self.demo {
+                        update::set_skipped_drives(&self.skip);
                     }
                 }
                 A::CheckUpdate => self.check_update(),
@@ -758,7 +774,7 @@ fn nav_panel(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     ring(&p, lc, 15.0, 3.5, 0.72, ACCENT, alpha(ACCENT2, 0.35));
     p.circle_filled(lc, 5.0, ACCENT2);
     p.text(Pos2::new(full.left() + 66.0, full.top() + 34.0), Align2::LEFT_CENTER, "SpaceMaster", fb(20.0), TEXT);
-    p.text(Pos2::new(full.left() + 67.0, full.top() + 56.0), Align2::LEFT_CENTER, "SAFE DISK CLEANER  ·  2.0", fsb(9.5), alpha(ACCENT, 0.85));
+    p.text(Pos2::new(full.left() + 67.0, full.top() + 56.0), Align2::LEFT_CENTER, format!("SAFE DISK CLEANER  ·  {}", update::VERSION), fsb(9.5), alpha(ACCENT, 0.85));
 
     let mut y = full.top() + 96.0;
     let entries: Vec<(Page, &str, &str, String, String)> = std::iter::once((
@@ -942,7 +958,7 @@ fn overview(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
                 tiles(ui, app, d, acts);
                 ui.add_space(22.0);
             }
-            drives(ui, app);
+            drives(ui, app, acts);
             ui.add_space(22.0);
             never_box(ui);
             ui.add_space(30.0);
@@ -1128,8 +1144,30 @@ fn tiles(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     }
 }
 
-fn drives(ui: &mut Ui, app: &App) {
-    ui.label(egui::RichText::new("YOUR DRIVES").font(fsb(11.0)).color(MUTED));
+fn drives(ui: &mut Ui, app: &App, acts: &mut Vec<A>) {
+    let skipped = app.drives.iter().filter(|d| app.skip.contains(&d.root.to_uppercase())).count();
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("YOUR DRIVES").font(fsb(11.0)).color(MUTED));
+        ui.label(
+            egui::RichText::new(if app.drives.len() > 1 {
+                "·  click a drive to include it in the scan or skip it"
+            } else {
+                "·  click the drive to include it in the scan or skip it"
+            })
+            .font(f(11.5))
+            .color(DIM),
+        );
+    });
+    if skipped > 0 {
+        ui.label(
+            egui::RichText::new(format!(
+                "{} skipped: SpaceMaster won't look for large files, duplicates, downloads or leftovers there. Known caches (browsers, Windows, pip…) are always checked.",
+                plural(skipped, "drive", "drives")
+            ))
+            .font(f(12.0))
+            .color(OPT),
+        );
+    }
     ui.add_space(4.0);
     let w = ui.available_width();
     let n = app.drives.len().max(1) as f32;
@@ -1143,17 +1181,36 @@ fn drives(ui: &mut Ui, app: &App) {
         let col = (k as f32) % per_row;
         let row = ((k as f32) / per_row).floor();
         let r = Rect::from_min_size(Pos2::new(area.left() + col * (dw + gap), area.top() + row * (104.0 + gap)), Vec2::new(dw, 104.0));
-        p.rect_filled(r, Rounding::same(16.0), CARD);
-        p.rect_stroke(r, Rounding::same(16.0), Stroke::new(1.0, LINE));
+        let on = !app.skip.contains(&dr.root.to_uppercase());
+        let can_toggle = app.scanning.is_none() && app.cleaning.is_none();
+        let resp = ui.interact(r, ui.id().with(("drive", k)), if can_toggle { Sense::click() } else { Sense::hover() });
+        let resp = if can_toggle {
+            resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if on { "Click to skip this drive in the next scan" } else { "Click to scan this drive again" })
+        } else {
+            resp
+        };
+        let hov = resp.hovered() && can_toggle;
+        p.rect_filled(r, Rounding::same(16.0), if hov { CARD_HI } else { CARD });
+        p.rect_stroke(r, Rounding::same(16.0), Stroke::new(1.0, if !on { alpha(LINE, 0.6) } else if hov { alpha(ACCENT, 0.6) } else { LINE }));
         let used = 1.0 - dr.free as f32 / dr.total.max(1) as f32;
-        let col_c = if used > 0.9 { DANGER } else if used > 0.75 { OPT } else { ACCENT };
+        let col_c = if !on { DIM } else if used > 0.9 { DANGER } else if used > 0.75 { OPT } else { ACCENT };
         let c = Pos2::new(r.left() + 52.0, r.center().y);
         ring(&p, c, 30.0, 6.0, used, col_c, alpha(LINE, 0.9));
-        p.text(c, Align2::CENTER_CENTER, format!("{:.0}%", used * 100.0), fsb(13.0), TEXT);
-        p.text(Pos2::new(r.left() + 100.0, r.top() + 36.0), Align2::LEFT_CENTER, format!("{} ({})", dr.label, dr.root.trim_end_matches('\\')), fsb(14.5), TEXT);
-        p.text(Pos2::new(r.left() + 100.0, r.top() + 60.0), Align2::LEFT_CENTER, format!("{} free of {}", size_str(dr.free as i64), size_str(dr.total as i64)), f(13.0), SUB);
-        if used > 0.9 {
+        p.text(c, Align2::CENTER_CENTER, format!("{:.0}%", used * 100.0), fsb(13.0), if on { TEXT } else { MUTED });
+        let tc = if on { TEXT } else { MUTED };
+        p.text(Pos2::new(r.left() + 100.0, r.top() + 36.0), Align2::LEFT_CENTER, format!("{} ({})", dr.label, dr.root.trim_end_matches('\\')), fsb(14.5), tc);
+        p.text(Pos2::new(r.left() + 100.0, r.top() + 60.0), Align2::LEFT_CENTER, format!("{} free of {}", size_str(dr.free as i64), size_str(dr.total as i64)), f(13.0), if on { SUB } else { DIM });
+        if !on {
+            p.text(Pos2::new(r.left() + 100.0, r.top() + 80.0), Align2::LEFT_CENTER, "Skipped in the next scan", f(11.5), OPT);
+        } else if used > 0.9 {
             p.text(Pos2::new(r.left() + 100.0, r.top() + 80.0), Align2::LEFT_CENTER, "Almost full: Windows slows down below 10% free", f(11.5), DANGER);
+        }
+        // the toggle in the corner
+        let tick = Pos2::new(r.right() - 26.0, r.top() + 26.0);
+        check_box(&p, tick, on, true, hov);
+        p.text(Pos2::new(tick.x - 18.0, tick.y), Align2::RIGHT_CENTER, if on { "Scan" } else { "Skip" }, fsb(11.5), if on { ACCENT } else { OPT });
+        if resp.clicked() {
+            acts.push(A::ToggleDrive(dr.root.to_uppercase()));
         }
     }
 }

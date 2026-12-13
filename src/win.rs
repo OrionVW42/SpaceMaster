@@ -641,6 +641,143 @@ pub fn style_own_window(caption_bgr: u32, text_bgr: u32) -> bool {
     }
 }
 
+// ---------- links (used by the self-test to build traps) ----------
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn CreateHardLinkW(new: *const u16, existing: *const u16, sec: *mut c_void) -> i32;
+}
+pub fn hard_link(new: &str, existing: &str) -> bool {
+    unsafe { CreateHardLinkW(lp(new).as_ptr(), lp(existing).as_ptr(), null_mut()) != 0 }
+}
+/// Creates a directory junction `link` -> `target` (what `mklink /J` does).
+pub fn junction(link: &str, target: &str) -> bool {
+    if std::fs::create_dir(link).is_err() {
+        return false;
+    }
+    let subst: Vec<u16> = format!("\\??\\{}", target.trim_end_matches('\\')).encode_utf16().collect();
+    let print: Vec<u16> = target.encode_utf16().collect();
+    let mut path: Vec<u16> = subst.clone();
+    path.push(0);
+    path.extend(&print);
+    path.push(0);
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend(0xA000_0003u32.to_le_bytes()); // IO_REPARSE_TAG_MOUNT_POINT
+    buf.extend(((8 + path.len() * 2) as u16).to_le_bytes());
+    buf.extend(0u16.to_le_bytes());
+    buf.extend(0u16.to_le_bytes());
+    buf.extend(((subst.len() * 2) as u16).to_le_bytes());
+    buf.extend((((subst.len() + 1) * 2) as u16).to_le_bytes());
+    buf.extend(((print.len() * 2) as u16).to_le_bytes());
+    for c in path {
+        buf.extend(c.to_le_bytes());
+    }
+    unsafe {
+        let h = CreateFileW(lp(link).as_ptr(), 0x4000_0000, 0, null_mut(), 3, 0x0200_0000 | 0x0020_0000, 0);
+        if h == -1 {
+            return false;
+        }
+        let mut ret = 0u32;
+        let ok = DeviceIoControl(h, 0x0009_00A4, buf.as_ptr() as *const c_void, buf.len() as u32, null_mut(), 0, &mut ret, null_mut()) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
+// ---------- HTTPS through Windows' own WinHTTP (no external programs) ----------
+#[link(name = "winhttp", kind = "raw-dylib")]
+extern "system" {
+    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> isize;
+    fn WinHttpSetTimeouts(h: isize, resolve: i32, connect: i32, send: i32, recv: i32) -> i32;
+    fn WinHttpConnect(s: isize, host: *const u16, port: u16, r: u32) -> isize;
+    fn WinHttpOpenRequest(c: isize, verb: *const u16, path: *const u16, ver: *const u16, refer: *const u16, accept: *const *const u16, flags: u32) -> isize;
+    fn WinHttpSendRequest(r: isize, headers: *const u16, hlen: u32, opt: *const c_void, olen: u32, total: u32, ctx: usize) -> i32;
+    fn WinHttpReceiveResponse(r: isize, res: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(r: isize, level: u32, name: *const u16, buf: *mut c_void, len: *mut u32, index: *mut u32) -> i32;
+    fn WinHttpQueryOption(h: isize, opt: u32, buf: *mut c_void, len: *mut u32) -> i32;
+    fn WinHttpQueryDataAvailable(r: isize, n: *mut u32) -> i32;
+    fn WinHttpReadData(r: isize, buf: *mut c_void, n: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(h: isize) -> i32;
+}
+
+struct Hnd(isize);
+impl Drop for Hnd {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// GET an https:// URL. With `out`, the body is streamed into that file; otherwise it is returned.
+/// `allow` sees the final URL after redirects and can refuse it.
+pub fn https_get(url: &str, out: Option<&str>, max: u64, allow: &dyn Fn(&str) -> bool) -> Result<Vec<u8>, String> {
+    let rest = url.strip_prefix("https://").ok_or("only https is allowed")?;
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    unsafe {
+        let s = Hnd(WinHttpOpen(w("SpaceMaster-updater").as_ptr(), 4, null(), null(), 0));
+        if s.0 == 0 {
+            return Err("could not start a web connection".into());
+        }
+        WinHttpSetTimeouts(s.0, 15_000, 15_000, 30_000, 60_000);
+        let c = Hnd(WinHttpConnect(s.0, w(host).as_ptr(), 443, 0));
+        if c.0 == 0 {
+            return Err("could not reach GitHub".into());
+        }
+        let r = Hnd(WinHttpOpenRequest(c.0, w("GET").as_ptr(), w(&path).as_ptr(), null(), null(), null(), 0x0080_0000));
+        if r.0 == 0 {
+            return Err("could not reach GitHub".into());
+        }
+        let headers = w("Accept: application/vnd.github+json, application/octet-stream\r\n");
+        if WinHttpSendRequest(r.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, null_mut()) == 0 {
+            return Err("no connection to GitHub".into());
+        }
+        let mut status = 0u32;
+        let mut len = 4u32;
+        WinHttpQueryHeaders(r.0, 19 | 0x2000_0000, null(), &mut status as *mut u32 as *mut c_void, &mut len, null_mut());
+        if status != 200 {
+            return Err(format!("GitHub answered {status}"));
+        }
+        let mut ubuf = [0u16; 2048];
+        let mut ulen = (ubuf.len() * 2) as u32;
+        if WinHttpQueryOption(r.0, 34, ubuf.as_mut_ptr() as *mut c_void, &mut ulen) != 0 {
+            let final_url = from_w(&ubuf);
+            if !allow(&final_url) {
+                return Err(format!("refused to download from {final_url}"));
+            }
+        }
+        let mut file = match out {
+            Some(p) => Some(std::fs::File::create(p).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let mut body = Vec::new();
+        let mut total = 0u64;
+        let mut chunk = vec![0u8; 1 << 16];
+        loop {
+            let mut avail = 0u32;
+            if WinHttpQueryDataAvailable(r.0, &mut avail) == 0 {
+                return Err("the download was interrupted".into());
+            }
+            if avail == 0 {
+                break;
+            }
+            let mut read = 0u32;
+            let want = avail.min(chunk.len() as u32);
+            if WinHttpReadData(r.0, chunk.as_mut_ptr() as *mut c_void, want, &mut read) == 0 {
+                return Err("the download was interrupted".into());
+            }
+            total += read as u64;
+            if total > max {
+                return Err("the download is unexpectedly large".into());
+            }
+            match &mut file {
+                Some(f) => std::io::Write::write_all(f, &chunk[..read as usize]).map_err(|e| e.to_string())?,
+                None => body.extend_from_slice(&chunk[..read as usize]),
+            }
+        }
+        Ok(body)
+    }
+}
+
 /// Creates a .lnk shortcut through the shell's own ShellLink object.
 pub fn create_shortcut(lnk: &str, target: &str, description: &str) -> bool {
     let clsid = Guid(0x00021401, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);

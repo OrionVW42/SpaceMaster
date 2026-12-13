@@ -31,11 +31,6 @@ extern "system" {
     fn CoInitializeEx(r: *mut c_void, flags: u32) -> i32;
     fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, out: *mut *mut c_void) -> i32;
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn GetWindowsDirectoryW(buf: *mut u16, len: u32) -> u32;
-}
-
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -91,18 +86,17 @@ fn shortcut(lnk: &str, target: &str) -> bool {
     }
 }
 
+/// The installed copy is running when Windows won't let us open its exe for writing.
 fn app_running() -> bool {
-    let mut b = [0u16; 300];
-    unsafe { GetWindowsDirectoryW(b.as_mut_ptr(), 300) };
-    let n = b.iter().position(|&c| c == 0).unwrap_or(0);
-    let tl = format!("{}\\System32\\tasklist.exe", String::from_utf16_lossy(&b[..n]));
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new(tl)
-        .args(["/FI", "IMAGENAME eq SpaceMaster.exe", "/NH"])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("spacemaster.exe"))
-        .unwrap_or(false)
+    use std::os::windows::fs::OpenOptionsExt;
+    let exe = format!("{}\\SpaceMaster.exe", install_dir());
+    if !std::path::Path::new(&exe).exists() {
+        return false;
+    }
+    match std::fs::OpenOptions::new().write(true).share_mode(0).open(&exe) {
+        Ok(_) => false,
+        Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
+    }
 }
 
 fn do_install(desktop: bool, run: bool) -> Result<String, String> {

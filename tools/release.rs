@@ -83,8 +83,64 @@ fn int_res(id: u16) -> *const u16 {
     id as usize as *const u16
 }
 
-/// Writes the icon (all sizes) and the application manifest into a finished exe.
-fn stamp(exe: &Path) {
+fn utf16z(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain(Some(0)).flat_map(|c| c.to_le_bytes()).collect()
+}
+fn pad4(b: &mut Vec<u8>) {
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+}
+/// One node of a VS_VERSIONINFO tree: length, value length, type, key, value, children.
+fn vnode(key: &str, value: &[u8], value_len: u16, kind: u16, children: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0, 0];
+    b.extend(value_len.to_le_bytes());
+    b.extend(kind.to_le_bytes());
+    b.extend(utf16z(key));
+    pad4(&mut b);
+    b.extend(value);
+    for c in children {
+        pad4(&mut b);
+        b.extend(c);
+    }
+    let len = b.len() as u16;
+    b[0..2].copy_from_slice(&len.to_le_bytes());
+    b
+}
+/// The "Details" tab of the file's Properties: product, publisher, version, copyright.
+fn version_info(description: &str, original: &str) -> Vec<u8> {
+    let v: Vec<u32> = env!("CARGO_PKG_VERSION").split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    let (ma, mi, pa) = (v[0], *v.get(1).unwrap_or(&0), *v.get(2).unwrap_or(&0));
+    let ms = (ma << 16) | mi;
+    let ls = pa << 16;
+    let mut fixed = Vec::new();
+    for x in [0xFEEF_04BDu32, 0x0001_0000, ms, ls, ms, ls, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0] {
+        fixed.extend(x.to_le_bytes());
+    }
+    let ver = format!("{ma}.{mi}.{pa}.0");
+    let pairs = [
+        ("CompanyName", "OrionVW42"),
+        ("FileDescription", description),
+        ("FileVersion", ver.as_str()),
+        ("InternalName", original.trim_end_matches(".exe")),
+        ("LegalCopyright", "Copyright (c) 2026 OrionVW42. MIT License."),
+        ("OriginalFilename", original),
+        ("ProductName", "SpaceMaster"),
+        ("ProductVersion", env!("CARGO_PKG_VERSION")),
+        ("Comments", "Open source: github.com/OrionVW42/SpaceMaster"),
+    ];
+    let strings: Vec<Vec<u8>> = pairs.iter().map(|(k, val)| vnode(k, &utf16z(val), (val.encode_utf16().count() + 1) as u16, 1, &[])).collect();
+    let table = vnode("040904b0", &[], 0, 1, &strings);
+    let sfi = vnode("StringFileInfo", &[], 0, 1, &[table]);
+    let var = vnode("Translation", &0x04b0_0409u32.to_le_bytes(), 4, 0, &[]);
+    let vfi = vnode("VarFileInfo", &[], 0, 1, &[var]);
+    vnode("VS_VERSION_INFO", &fixed, 52, 0, &[sfi, vfi])
+}
+
+/// Writes the icon (all sizes), the application manifest and the version info into a finished exe.
+fn stamp(exe: &Path, description: &str) {
+    let original = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let vinfo = version_info(description, &original);
     let ico = std::fs::read(root().join("assets/app.ico")).unwrap_or_else(|e| fail(&format!("icon: {e}")));
     let manifest = std::fs::read(root().join("assets/app.manifest")).unwrap_or_else(|e| fail(&format!("manifest: {e}")));
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
@@ -106,6 +162,7 @@ fn stamp(exe: &Path) {
         }
         ok &= UpdateResourceW(h, int_res(14), int_res(1), 0x0409, group.as_ptr(), group.len() as u32) != 0;
         ok &= UpdateResourceW(h, int_res(24), int_res(1), 0x0409, manifest.as_ptr(), manifest.len() as u32) != 0;
+        ok &= UpdateResourceW(h, int_res(16), int_res(1), 0x0409, vinfo.as_ptr(), vinfo.len() as u32) != 0;
         if EndUpdateResourceW(h, if ok { 0 } else { 1 }) == 0 || !ok {
             fail("resource update failed");
         }
@@ -194,14 +251,14 @@ fn main() {
     cargo(&["build", "--release", "--bin", "SpaceMaster"], &[]);
     let app = dist.join("SpaceMaster.exe");
     std::fs::copy(built.join("SpaceMaster.exe"), &app).unwrap_or_else(|e| fail(&e.to_string()));
-    stamp(&app);
+    stamp(&app, "SpaceMaster - safe disk space cleaner");
     privacy_check(&app);
 
     println!("ship: building the installer");
     cargo(&["build", "--release", "-p", "spacemaster-setup"], &[("SM_APP_EXE", app.to_string_lossy().to_string())]);
     let setup = dist.join("SpaceMasterSetup.exe");
     std::fs::copy(built.join("SpaceMasterSetup.exe"), &setup).unwrap_or_else(|e| fail(&e.to_string()));
-    stamp(&setup);
+    stamp(&setup, "SpaceMaster Setup");
     privacy_check(&setup);
 
     let bytes = std::fs::read(&app).unwrap_or_default();

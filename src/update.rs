@@ -1,9 +1,8 @@
 //! Self-update from GitHub Releases: check at start (or from Settings), download the new
 //! SpaceMaster.exe in the background, verify its SHA-256 against the release's spacemaster-update.json,
 //! and swap it in on restart. Works for the standalone exe and the installed copy alike.
-//! Uses Windows' own curl.exe (in every Windows 10 1803+ and 11), so no extra libraries.
+//! Downloads go through Windows' own WinHTTP, inside this process: no helper programs are started.
 use crate::win;
-use std::os::windows::process::CommandExt;
 
 pub const REPO: &str = "OrionVW42/SpaceMaster";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -26,13 +25,35 @@ fn update_dir() -> String {
     format!("{}\\update", data_dir())
 }
 
-// ---------- settings ----------
+// ---------- settings (a small key=value file in %LocalAppData%\SpaceMaster) ----------
+fn settings_file() -> String {
+    format!("{}\\settings.txt", data_dir())
+}
+pub fn setting(key: &str) -> Option<String> {
+    let txt = std::fs::read_to_string(settings_file()).ok()?;
+    txt.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+}
+pub fn set_setting(key: &str, value: &str) {
+    let txt = std::fs::read_to_string(settings_file()).unwrap_or_default();
+    let mut lines: Vec<String> = txt.lines().filter(|l| l.split_once('=').map_or(true, |(k, _)| k.trim() != key)).map(|l| l.to_string()).collect();
+    lines.push(format!("{key}={value}"));
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(settings_file(), lines.join("\n") + "\n");
+}
 pub fn auto_update() -> bool {
-    std::fs::read_to_string(format!("{}\\settings.txt", data_dir())).map(|s| !s.contains("auto_update=0")).unwrap_or(true)
+    setting("auto_update").map_or(true, |v| v != "0")
 }
 pub fn set_auto_update(on: bool) {
-    let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(format!("{}\\settings.txt", data_dir()), format!("auto_update={}\n", if on { 1 } else { 0 }));
+    set_setting("auto_update", if on { "1" } else { "0" });
+}
+/// Drives the user unticked on the overview ("D:\", "E:\").
+pub fn skipped_drives() -> std::collections::HashSet<String> {
+    setting("skip_drives").map(|v| v.split(';').filter(|s| !s.is_empty()).map(|s| s.to_uppercase()).collect()).unwrap_or_default()
+}
+pub fn set_skipped_drives(s: &std::collections::HashSet<String>) {
+    let mut v: Vec<&String> = s.iter().collect();
+    v.sort();
+    set_setting("skip_drives", &v.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(";"));
 }
 
 /// Tests point this at a local folder (file:///...) instead of api.github.com.
@@ -44,38 +65,26 @@ fn host_ok(url: &str) -> bool {
         return true;
     }
     let u = url.to_lowercase();
-    ["https://github.com/", "https://api.github.com/", "https://objects.githubusercontent.com/", "https://release-assets.githubusercontent.com/"].iter().any(|h| u.starts_with(h))
-}
-
-fn curl() -> Option<String> {
-    let p = format!("{}\\System32\\curl.exe", win::windows_dir());
-    if win::file_exists(&p) {
-        Some(p)
-    } else {
-        None
-    }
+    ["https://github.com/", "https://api.github.com/", "https://objects.githubusercontent.com/", "https://release-assets.githubusercontent.com/", "https://github-releases.githubusercontent.com/"]
+        .iter()
+        .any(|h| u.starts_with(h))
 }
 
 fn fetch(url: &str, out: Option<&str>) -> Result<Vec<u8>, String> {
     if !host_ok(url) {
         return Err(format!("refused to download from {url}"));
     }
-    let c = curl().ok_or("Updates need Windows 10 (version 1803) or newer")?;
-    let mut cmd = std::process::Command::new(c);
-    cmd.args(["-fsSL", "--max-time", "600", "--retry", "2", "-H", "User-Agent: SpaceMaster-updater", "-H", "Accept: application/vnd.github+json"]);
-    if url.starts_with("https://") {
-        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    // Tests serve a fake release from a local folder.
+    if let Some(local) = url.strip_prefix("file:///") {
+        let path = local.replace("%20", " ").replace('/', "\\");
+        let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+        if let Some(o) = out {
+            std::fs::write(o, &data).map_err(|e| e.to_string())?;
+            return Ok(Vec::new());
+        }
+        return Ok(data);
     }
-    if let Some(o) = out {
-        cmd.args(["-o", o]);
-    }
-    cmd.arg(url).creation_flags(0x0800_0000);
-    let o = cmd.output().map_err(|e| e.to_string())?;
-    if !o.status.success() {
-        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-        return Err(if err.is_empty() { "no connection to GitHub".into() } else { err });
-    }
-    Ok(o.stdout)
+    win::https_get(url, out, MAX_EXE, &host_ok)
 }
 
 fn newer(a: &str, b: &str) -> bool {

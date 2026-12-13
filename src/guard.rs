@@ -106,7 +106,14 @@ pub fn init() {
         add_to(&mut n.protected, &p);
     }
     add_to(&mut n.never_inside, &format!("{}\\.cache\\huggingface", b.profile));
-    for s in ["Temp", "SoftwareDistribution\\Download", "Logs\\CBS", "Minidump", "LiveKernelReports"] {
+    for s in [
+        "Temp",
+        "SoftwareDistribution\\Download",
+        "Logs\\CBS",
+        "Minidump",
+        "LiveKernelReports",
+        "ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache",
+    ] {
         n.win_allow.push(join(&b.win, s));
     }
     for s in [

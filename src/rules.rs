@@ -364,21 +364,7 @@ fn hotfix_installed(kb: &str) -> bool {
                 }
             }
         }
-        // Plus the classic hotfix list (what Settings > Update history shows).
-        use std::os::windows::process::CommandExt;
-        let ps = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", win::windows_dir());
-        if let Ok(o) = std::process::Command::new(ps)
-            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-HotFix).HotFixID"])
-            .creation_flags(0x0800_0000)
-            .output()
-        {
-            for l in String::from_utf8_lossy(&o.stdout).lines() {
-                let l = l.trim().to_uppercase();
-                if l.starts_with("KB") {
-                    s.insert(l);
-                }
-            }
-        }
+        // Unknown KB = not pre-selected, which is the safe direction.
         s
     });
     set.contains(&kb.to_uppercase())
@@ -657,13 +643,14 @@ impl<'a> Builder<'a> {
             let mut it = Item::new(
                 Cat::System,
                 "Delivery Optimization cache",
-                "Update files Windows keeps to share with other PCs. Cleared with Windows' own command.",
+                "Update files Windows keeps to share with other PCs. The Delivery Optimization service is paused while its cache is emptied, then started again.",
                 Safety::Safe,
                 Act::DeliveryOpt,
             );
             it.admin = true;
             it.size = sz;
             it.open_path = do_cache.clone();
+            it.paths.push(do_cache.clone());
             if !self.admin {
                 it.safety = Safety::Locked;
                 it.lock_label = "NEEDS ADMIN";
@@ -969,6 +956,10 @@ impl<'a> Builder<'a> {
         let appid = Regex::new(r#""appid"\s+"(\d+)""#).expect("re");
         let instdir = Regex::new(r#""installdir"\s+"([^"]+)""#).expect("re");
         for lib in libs {
+            // A Steam library on a drive the user chose not to scan is left alone.
+            if !self.r.roots.iter().any(|d| lib.to_uppercase().starts_with(&d.to_uppercase())) {
+                continue;
+            }
             let mut ids: HashSet<String> = HashSet::new();
             let mut dirs: HashSet<String> = HashSet::new();
             let mut parsed_all = true;

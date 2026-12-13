@@ -16,7 +16,8 @@ pub struct ScanOutput {
     pub timing: String,
 }
 
-pub fn scan(prog: Arc<Progress>) -> ScanOutput {
+/// skip: drive roots ("D:\") the user unticked. Known cache locations are still measured; skipped drives are not walked.
+pub fn scan(prog: Arc<Progress>, skip: &HashSet<String>) -> ScanOutput {
     let t0 = std::time::Instant::now();
     guard::init();
     prog.set_phase("Reading installed programs");
@@ -30,7 +31,8 @@ pub fn scan(prog: Arc<Progress>) -> ScanOutput {
     }
     find_steam();
     find_epic(&mut install_dirs);
-    let r = scan::run(prog.clone(), install_dirs);
+    let roots: Vec<String> = win::fixed_drives().into_iter().filter(|d| !skip.contains(&d.to_uppercase())).collect();
+    let r = scan::run(prog.clone(), install_dirs, roots);
     if prog.cancel.load(Ordering::Relaxed) {
         return ScanOutput { items: Vec::new(), files_seen: r.files_seen, bytes_seen: 0, seconds: 0.0, timing: String::new() };
     }
@@ -229,7 +231,7 @@ pub fn clean(sel: &[Item], permanent_personal: bool, progress: &dyn Fn(usize, &s
                     res.log.push(format!("Skipped (update waiting for restart): {}", it.title));
                     continue;
                 }
-                clean_windows_update(it, &mut st, cancel, &mut res);
+                clean_with_services(it, &["wuauserv", "bits"], &mut st, cancel, &mut res);
             }
             Act::SysFile => {
                 for p in &it.paths {
@@ -239,12 +241,8 @@ pub fn clean(sel: &[Item], permanent_personal: bool, progress: &dyn Fn(usize, &s
                 }
             }
             Act::DeliveryOpt => {
-                let before = total_free();
-                let rc = run_tool("WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile -NonInteractive -Command \"Delete-DeliveryOptimizationCache -Force\"", 120_000);
-                if rc != 0 {
-                    res.log.push(format!("Windows could not clear the Delivery Optimization cache (code {rc})"));
-                }
-                st.bytes = (total_free() - before).max(0);
+                // Pause the Delivery Optimization service, empty its cache through the safety gate, start it again.
+                clean_with_services(it, &["DoSvc"], &mut st, cancel, &mut res);
             }
             Act::Dism => {
                 let before = total_free();
@@ -329,12 +327,12 @@ extern "system" {
     fn CloseServiceHandle(h: isize) -> i32;
 }
 
-/// Microsoft's documented sequence: stop the update services, clear the download folder, start them again.
-fn clean_windows_update(it: &Item, st: &mut DelStats, cancel: &AtomicBool, res: &mut CleanResult) {
+/// Microsoft's documented sequence: stop the service that owns a cache, clear the cache folder, start the service again.
+fn clean_with_services(it: &Item, services: &[&str], st: &mut DelStats, cancel: &AtomicBool, res: &mut CleanResult) {
     let mut stopped: Vec<isize> = Vec::new();
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), 1) };
     if scm != 0 {
-        for name in ["wuauserv", "bits"] {
+        for &name in services {
             unsafe {
                 let h = OpenServiceW(scm, win::w(name).as_ptr(), 0x4 | 0x10 | 0x20);
                 if h == 0 {
@@ -372,9 +370,9 @@ fn clean_windows_update(it: &Item, st: &mut DelStats, cancel: &AtomicBool, res: 
 }
 
 // ---------- text report (no window, deletes nothing) ----------
-pub fn report(file: &str) {
+pub fn report(file: &str, skip: &HashSet<String>) {
     let prog = Arc::new(Progress::default());
-    let out = scan(prog);
+    let out = scan(prog, skip);
     let mut s = format!(
         "SpaceMaster {} scan report  admin={}  files={}  data={}  seconds={:.1} ({})\n",
         env!("CARGO_PKG_VERSION"),
@@ -538,7 +536,7 @@ pub fn self_test(sandbox: &str, log_file: &str) -> bool {
             let _ = f.set_times(std::fs::FileTimes::new().set_modified(five_days).set_created(five_days));
         }
         let link = format!("{cache}\\link");
-        run_tool("cmd.exe", &format!("/c mklink /J \"{link}\" \"{precious}\""), 10_000);
+        win::junction(&link, &precious);
         ck(win::file_exists(&format!("{link}\\keep.txt")), "junction created for the test");
         let locked = format!("{cache}\\locked.bin");
         fs(&locked, "locked");
@@ -564,7 +562,7 @@ pub fn self_test(sandbox: &str, log_file: &str) -> bool {
         ck(win::dir_exists(&cache), "cache root folder itself is kept");
 
         let root_link = format!("{sandbox}\\app\\linkroot");
-        run_tool("cmd.exe", &format!("/c mklink /J \"{root_link}\" \"{precious}\""), 10_000);
+        win::junction(&root_link, &precious);
         ck(
             guard::delete_contents(&root_link, 0, None, true, &mut DelStats::default(), &AtomicBool::new(false)).is_some() && win::file_exists(&format!("{precious}\\keep.txt")),
             "cache root that is a link is refused",
@@ -607,7 +605,7 @@ pub fn self_test(sandbox: &str, log_file: &str) -> bool {
             std::fs::write(p, if i == 3 { &other } else { &data }).expect("write");
         }
         let hard = format!("{dd}\\hardlink-to-a.mkv");
-        run_tool("cmd.exe", &format!("/c mklink /H \"{hard}\" \"{}\"", paths[0]), 10_000);
+        win::hard_link(&hard, &paths[0]);
         let times = [30, 2, 400, 1]; // days old: b is newest
         for (p, d) in paths.iter().zip(times) {
             let t = std::time::SystemTime::now() - std::time::Duration::from_secs(d * 86400);

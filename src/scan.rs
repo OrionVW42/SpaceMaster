@@ -76,6 +76,8 @@ pub struct ScanResult {
     pub seconds: f64,
     pub dup_sets: u32,
     pub walk_seconds: f64,
+    /// The drives the user chose to scan (e.g. "D:\").
+    pub roots: Vec<String>,
 }
 
 /// Live progress, read by the window while the scan runs.
@@ -129,7 +131,7 @@ struct Shared {
     install_dirs: HashSet<String>,
 }
 
-pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>) -> ScanResult {
+pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>, roots: Vec<String>) -> ScanResult {
     let t0 = std::time::Instant::now();
     let b = guard::base();
     let sh = Arc::new(Shared {
@@ -144,7 +146,7 @@ pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>) -> ScanResult {
         install_dirs: install_dirs.into_iter().map(|s| s.to_lowercase()).collect(),
     });
     prog.set_phase("Scanning drives");
-    for d in win::fixed_drives() {
+    for d in roots.clone() {
         push(&sh, Job { dir: d, acc: None, no_large: false, in_app: false, no_dev: false, dot: false, depth: 0 });
     }
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
@@ -165,6 +167,7 @@ pub fn run(prog: Arc<Progress>, install_dirs: HashSet<String>) -> ScanResult {
         }
     }
     res.walk_seconds = t0.elapsed().as_secs_f64();
+    res.roots = roots;
     res.files_seen = prog.files.load(Ordering::Relaxed);
     res.seconds = res.walk_seconds;
     res

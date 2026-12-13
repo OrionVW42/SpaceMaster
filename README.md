@@ -17,7 +17,11 @@ Get the latest version from **[Releases](https://github.com/OrionVW42/SpaceMaste
 
 Nothing else needs to be installed. SpaceMaster **updates itself**: at start (or from Settings > Check for updates) it looks at this repository's Releases, downloads a newer version in the background, checks it against the published SHA-256 fingerprint, and swaps it in the next time it opens (or right away with *Restart to update*). You can turn automatic checks off in Settings.
 
-> The exe isn't code-signed, so Windows SmartScreen may warn the first time: click **More info → Run anyway**.
+> The exe isn't code-signed yet, so Windows SmartScreen may warn the first time: click **More info → Run anyway**. If an antivirus flags it, that's a false positive from a new, unsigned program; the full source is here, and SpaceMaster starts no helper programs, downloads only its own updates from this repo's Releases (checked against a SHA-256 fingerprint), and sends nothing about your files anywhere.
+
+## Choose your drives
+
+On the overview, click a drive to include it in the scan or skip it (the choice is remembered). Skipped drives aren't searched for large files, duplicates, downloads or leftovers; known caches such as browsers, Windows and pip are always checked.
 
 ## What it finds
 

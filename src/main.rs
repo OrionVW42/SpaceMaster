@@ -67,13 +67,13 @@ fn uninstall(quiet: bool) {
     let _ = winreg::RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SpaceMaster");
     let _ = std::fs::remove_dir_all(update::data_dir()); // settings + any downloaded update
     if !local.is_empty() && win::eq_ic(dir.trim_end_matches('\\'), &expected) {
-        use std::os::windows::process::CommandExt;
-        // The running exe cannot delete itself: a hidden cmd waits a moment, then removes the install folder.
-        let _ = std::process::Command::new(format!("{}\\System32\\cmd.exe", win::windows_dir()))
-            .raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{expected}\""))
-            .current_dir(std::env::temp_dir())
-            .creation_flags(0x0800_0000)
-            .spawn();
+        // A running exe can't be deleted, but it can be moved: park it in Temp (Windows clears that), then remove the folder.
+        if let Ok(me) = std::env::current_exe() {
+            let parked = std::env::temp_dir().join(format!("SpaceMaster-removed-{}.tmp", std::process::id()));
+            let _ = std::fs::rename(&me, &parked);
+        }
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        let _ = std::fs::remove_dir_all(&expected);
     }
     if !quiet {
         win::message_box("SpaceMaster has been removed.", "SpaceMaster", 0x40);
@@ -87,7 +87,8 @@ fn main() {
         std::process::exit(if ok { 0 } else { 1 });
     }
     if args.len() >= 3 && args[1] == "--report" {
-        engine::report(&args[2]);
+        let skip: std::collections::HashSet<String> = arg(&args, "--skip").map(|s| s.split(';').map(|d| d.to_uppercase()).collect()).unwrap_or_default();
+        engine::report(&args[2], &skip);
         return;
     }
     if args.len() >= 3 && args[1] == "--update-check" {
