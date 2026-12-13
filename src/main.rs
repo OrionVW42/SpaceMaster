@@ -117,6 +117,7 @@ fn main() {
         review: args.iter().any(|a| a == "--review"),
         extras: args.iter().any(|a| a == "--extras"),
         group: arg(&args, "--group"),
+        untick: args.iter().any(|a| a == "--untick"),
         frames: 0,
         sent: false,
     });

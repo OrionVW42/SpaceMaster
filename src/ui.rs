@@ -104,6 +104,7 @@ pub struct ShotCfg {
     pub review: bool,
     pub extras: bool,
     pub group: Option<String>,
+    pub untick: bool,
     pub frames: u32,
     pub sent: bool,
 }
@@ -116,6 +117,8 @@ struct Scanning {
 struct ReviewState {
     permanent: bool,
     include_keepers: bool,
+    /// Items unticked on the review screen: left out of this clean.
+    off: HashSet<usize>,
 }
 struct Cleaning {
     rx: mpsc::Receiver<CleanResult>,
@@ -178,6 +181,8 @@ enum A {
     Admin,
     Extras(Option<u32>),
     ToggleDrive(String),
+    ReviewToggle(usize),
+    ReviewSet(Vec<usize>, bool),
     CheckUpdate,
     RestartUpdate,
     SetAuto(bool),
@@ -406,10 +411,35 @@ impl App {
                 }
                 A::Review => {
                     if self.items.iter().any(|i| i.selected) {
-                        self.review = Some(ReviewState { permanent: false, include_keepers: false });
+                        self.review = Some(ReviewState { permanent: false, include_keepers: false, off: HashSet::new() });
                     }
                 }
-                A::Back => self.review = None,
+                A::Back => {
+                    // What was unticked on the review screen stays unticked in the lists.
+                    if let Some(rv) = self.review.take() {
+                        for i in rv.off {
+                            self.items[i].selected = false;
+                        }
+                    }
+                }
+                A::ReviewToggle(i) => {
+                    if let Some(rv) = &mut self.review {
+                        if !rv.off.remove(&i) {
+                            rv.off.insert(i);
+                        }
+                    }
+                }
+                A::ReviewSet(v, on) => {
+                    if let Some(rv) = &mut self.review {
+                        for i in v {
+                            if on {
+                                rv.off.remove(&i);
+                            } else {
+                                rv.off.insert(i);
+                            }
+                        }
+                    }
+                }
                 A::Clean => self.start_clean(d),
                 A::CloseDone => self.done = None,
                 A::KeepSet(set, k) => {
@@ -488,7 +518,11 @@ impl App {
         let Some(rv) = &self.review else { return };
         let permanent = rv.permanent;
         let include_keepers = rv.include_keepers;
-        let mut idx: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].selected && (include_keepers || !d.is_keeper(i))).collect();
+        let off = rv.off.clone();
+        let mut idx: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].selected && (include_keepers || !d.is_keeper(i)) && !off.contains(&i)).collect();
+        for &i in &off {
+            self.items[i].selected = false; // unticked on the review screen: not cleaned, and no longer selected
+        }
         idx.sort_by(|&a, &b| self.items[b].size.cmp(&self.items[a].size));
         if idx.is_empty() {
             return;
@@ -722,12 +756,19 @@ impl App {
             }
             let extras = s.extras;
             let review = s.review;
+            let untick = s.untick;
             if extras {
                 let d = self.dups();
                 self.apply(vec![A::Extras(None)], &d);
             }
             if review {
-                self.review = Some(ReviewState { permanent: false, include_keepers: false });
+                let mut off = HashSet::new();
+                if untick {
+                    let sel: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].selected).collect();
+                    off.extend(sel.iter().copied().filter(|&i| self.items[i].act == Act::Personal).take(1));
+                    off.extend(sel.iter().copied().filter(|&i| self.items[i].act != Act::Personal).take(2));
+                }
+                self.review = Some(ReviewState { permanent: false, include_keepers: false, off });
             }
         }
         let s = self.shot.as_mut().expect("shot");
@@ -866,11 +907,11 @@ fn nav_stats(app: &App, c: Cat, d: &Dups) -> (usize, i64) {
 }
 
 // ---------- bottom action bar ----------
-fn sel_totals(items: &[Item], d: &Dups, permanent: bool, include_keepers: bool) -> (usize, i64, Vec<(Outcome, i64, usize)>) {
+fn sel_totals(items: &[Item], d: &Dups, permanent: bool, include_keepers: bool, off: &HashSet<usize>) -> (usize, i64, Vec<(Outcome, i64, usize)>) {
     let mut by: HashMap<Outcome, (i64, usize)> = HashMap::new();
     let (mut n, mut size) = (0, 0);
     for (i, it) in items.iter().enumerate() {
-        if !it.selected || (!include_keepers && d.is_keeper(i)) {
+        if !it.selected || (!include_keepers && d.is_keeper(i)) || off.contains(&i) {
             continue;
         }
         n += 1;
@@ -888,7 +929,7 @@ fn action_bar(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     let full = ui.max_rect();
     let p = ui.painter().clone();
     p.line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, LINE));
-    let (n, size, by) = sel_totals(&app.items, d, false, false);
+    let (n, size, by) = sel_totals(&app.items, d, false, false, &HashSet::new());
     let x0 = full.left() + 28.0;
     if n == 0 {
         p.text(Pos2::new(x0, full.top() + 32.0), Align2::LEFT_CENTER, "Nothing selected", fsb(18.0), TEXT);
@@ -1003,7 +1044,7 @@ fn hero(ui: &mut Ui, app: &App, d: &Dups, acts: &mut Vec<A>) {
     let g = ui.fonts(|f| f.layout_job(job));
     p.galley(Pos2::new(r.left() + 36.0, r.top() + 112.0), g, SUB);
     // ring: selected share of what can be removed
-    let (_, sel_size, _) = sel_totals(&app.items, d, false, false);
+    let (_, sel_size, _) = sel_totals(&app.items, d, false, false, &HashSet::new());
     let total = safe + more;
     let frac = if total > 0 { sel_size as f32 / total as f32 } else { 0.0 };
     ring(&p, rc, 78.0, 10.0, if app.scanned { frac.max(0.02) } else { 0.0 }, ACCENT, alpha(LINE, 0.9));
@@ -1933,14 +1974,24 @@ fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
     let rv = app.review.as_mut().expect("review");
     let items = &app.items;
     let keepers_sel: Vec<usize> = (0..items.len()).filter(|&i| items[i].selected && d.is_keeper(i)).collect();
-    let (n, size, by) = sel_totals(items, d, rv.permanent, rv.include_keepers);
+    // n/size = what will really be cleaned (ticked here); `by` = every section, ticked or not.
+    let (n, size, _) = sel_totals(items, d, rv.permanent, rv.include_keepers, &rv.off);
+    let (total_n, _, by) = sel_totals(items, d, rv.permanent, rv.include_keepers, &HashSet::new());
     let needs_admin = items.iter().filter(|i| i.selected && i.admin && !app.admin).count();
     let has_personal = items.iter().any(|i| i.selected && i.act == Act::Personal);
     let has_dism = items.iter().any(|i| i.selected && i.act == Act::Dism);
     egui::Frame::none().inner_margin(egui::Margin { left: 36.0, right: 30.0, top: 28.0, bottom: 20.0 }).show(ui, |ui| {
         ui.label(egui::RichText::new("LAST CHECK").font(fsb(11.0)).color(ACCENT));
         ui.label(egui::RichText::new(format!("{}  ·  {}", plural(n, "item", "items"), size_str(size))).font(fb(30.0)).color(TEXT));
-        ui.label(egui::RichText::new("This is everything that will happen, grouped by what happens to it. Nothing has been touched yet.").font(f(14.0)).color(SUB));
+        ui.label(
+            egui::RichText::new(if n < total_n {
+                format!("{} of {} items ticked. Untick anything you want to keep; only ticked items are cleaned. Nothing has been touched yet.", n, total_n)
+            } else {
+                "This is everything that will happen, grouped by what happens to it. Untick anything you want to keep. Nothing has been touched yet.".to_string()
+            })
+            .font(f(14.0))
+            .color(SUB),
+        );
         ui.add_space(12.0);
         // choices
         if has_personal {
@@ -1996,22 +2047,38 @@ fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
         let list_h = (ui.available_height() - footer_h).max(120.0);
         ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).max_height(list_h).show(ui, |ui| {
-                for (o, s, c) in &by {
+                for (o, _, c) in &by {
                     let col = outcome_color(*o);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 20.0), Sense::hover());
-                        ui.painter().rect_filled(r, Rounding::same(2.0), col);
-                        ui.label(egui::RichText::new(outcome_title(*o)).font(fsb(15.0)).color(TEXT));
-                        ui.label(egui::RichText::new(format!("{}  ·  {}", plural(*c, "item", "items"), size_str(*s))).font(f(13.0)).color(col));
-                    });
-                    ui.add_space(2.0);
                     let mut list: Vec<usize> = (0..items.len())
                         .filter(|&i| items[i].selected && (rv.include_keepers || !d.is_keeper(i)) && items[i].outcome(rv.permanent) == *o)
                         .collect();
                     list.sort_by_key(|&i| std::cmp::Reverse(items[i].size));
+                    let on: Vec<usize> = list.iter().copied().filter(|i| !rv.off.contains(i)).collect();
+                    let on_size: i64 = on.iter().map(|&i| items[i].size).sum();
+                    ui.add_space(6.0);
+                    // section header: one tick for the whole section
+                    let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+                    let hresp = hresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if on.is_empty() { "Tick everything in this section" } else { "Untick everything in this section" });
+                    let p = ui.painter().clone();
+                    let all_on = on.len() == list.len();
+                    let bc = Pos2::new(hr.left() + 12.0, hr.center().y);
+                    if !on.is_empty() && !all_on {
+                        // partly ticked: an outlined box with a dash
+                        check_box(&p, bc, false, true, hresp.hovered());
+                        p.rect_filled(Rect::from_center_size(bc, Vec2::new(10.0, 2.5)), Rounding::same(1.0), ACCENT);
+                    } else {
+                        check_box(&p, bc, all_on, true, hresp.hovered());
+                    }
+                    p.rect_filled(Rect::from_min_size(Pos2::new(hr.left() + 32.0, hr.center().y - 10.0), Vec2::new(4.0, 20.0)), Rounding::same(2.0), col);
+                    let t = p.text(Pos2::new(hr.left() + 44.0, hr.center().y), Align2::LEFT_CENTER, outcome_title(*o), fsb(15.0), TEXT);
+                    let count = if on.len() == *c { format!("{}  ·  {}", plural(*c, "item", "items"), size_str(on_size)) } else { format!("{} of {} ticked  ·  {}", on.len(), c, size_str(on_size)) };
+                    p.text(Pos2::new(t.right() + 12.0, hr.center().y), Align2::LEFT_CENTER, count, f(13.0), col);
+                    if hresp.clicked() {
+                        acts.push(A::ReviewSet(list.clone(), on.is_empty()));
+                    }
+                    ui.add_space(2.0);
                     for i in list {
-                        review_row(ui, &items[i], col, acts);
+                        review_row(ui, &items[i], i, !rv.off.contains(&i), col, acts);
                     }
                 }
             });
@@ -2031,35 +2098,50 @@ fn review_page(ui: &mut Ui, app: &mut App, d: &Dups, acts: &mut Vec<A>) {
     });
 }
 
-fn review_row(ui: &mut Ui, it: &Item, col: Color32, acts: &mut Vec<A>) {
+fn review_row(ui: &mut Ui, it: &Item, idx: usize, on: bool, col: Color32, acts: &mut Vec<A>) {
     let lines = it.paths.len().clamp(1, 3) as f32 + if it.paths.len() > 3 { 1.0 } else { 0.0 };
     let h = 34.0 + lines * 17.0;
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter().clone();
     let row = r.shrink2(Vec2::new(0.0, 2.0));
-    p.rect_filled(row, Rounding::same(10.0), if resp.hovered() { CARD_HI } else { CARD });
-    p.circle_filled(Pos2::new(row.left() + 16.0, row.top() + 18.0), 3.5, col);
-    let tw = row.width() - 240.0;
-    text_line(ui, &p, Pos2::new(row.left() + 30.0, row.top() + 18.0), Align2::LEFT_CENTER, &it.title, fsb(13.5), TEXT, tw);
+    let hov = resp.hovered();
+    p.rect_filled(row, Rounding::same(10.0), if hov { CARD_HI } else if on { CARD } else { alpha(CARD, 0.45) });
+    if on {
+        p.rect_filled(Rect::from_min_size(row.min, Vec2::new(3.0, row.height())), Rounding::same(2.0), alpha(col, 0.8));
+    }
+    check_box(&p, Pos2::new(row.left() + 20.0, row.top() + 18.0), on, true, hov);
+    let (tc, mc) = if on { (TEXT, MUTED) } else { (DIM, alpha(DIM, 0.8)) };
+    let x = row.left() + 42.0;
+    let tw = row.width() - 252.0;
+    let tr = text_line(ui, &p, Pos2::new(x, row.top() + 18.0), Align2::LEFT_CENTER, &it.title, fsb(13.5), tc, tw);
+    if !on {
+        p.text(Pos2::new(tr.right() + 10.0, row.top() + 18.0), Align2::LEFT_CENTER, "kept · won't be cleaned", f(12.0), OPT);
+    }
     let mut y = row.top() + 37.0;
     let paths: Vec<String> = if it.paths.is_empty() { vec![it.main_path().to_string()] } else { it.paths.iter().take(3).cloned().collect() };
     for path in &paths {
         let shown = if path.is_empty() { it.detail.clone() } else { path.clone() };
-        text_line(ui, &p, Pos2::new(row.left() + 30.0, y), Align2::LEFT_CENTER, &shown, f(12.0), MUTED, tw);
+        text_line(ui, &p, Pos2::new(x, y), Align2::LEFT_CENTER, &shown, f(12.0), mc, tw);
         y += 17.0;
     }
     if it.paths.len() > 3 {
-        p.text(Pos2::new(row.left() + 30.0, y), Align2::LEFT_CENTER, format!("+ {} more folders", it.paths.len() - 3), f(12.0), DIM);
+        p.text(Pos2::new(x, y), Align2::LEFT_CENTER, format!("+ {} more folders", it.paths.len() - 3), f(12.0), DIM);
     }
-    p.text(Pos2::new(row.right() - 14.0, row.top() + 18.0), Align2::RIGHT_CENTER, it.size_text(), fsb(13.5), TEXT);
+    p.text(Pos2::new(row.right() - 14.0, row.top() + 18.0), Align2::RIGHT_CENTER, it.size_text(), fsb(13.5), tc);
     if it.write > 0 {
         p.text(Pos2::new(row.right() - 14.0, row.top() + 37.0), Align2::RIGHT_CENTER, format!("modified {}", win::date_str(it.write)), f(11.5), DIM);
     }
-    if resp.hovered() {
+    let mut inner = false;
+    if hov {
         let br = Rect::from_center_size(Pos2::new(row.right() - 160.0, row.top() + 18.0), Vec2::splat(26.0));
-        if icon_button(ui, br, ui.id().with(("rvr", it.title.as_str(), it.main_path())), "\u{E838}", "Show in File Explorer") {
+        if icon_button(ui, br, ui.id().with(("rvr", idx)), "\u{E838}", "Show in File Explorer") {
+            inner = true;
             acts.push(A::Reveal(it.main_path().to_string()));
         }
+    }
+    if resp.clicked() && !inner {
+        acts.push(A::ReviewToggle(idx));
     }
 }
 

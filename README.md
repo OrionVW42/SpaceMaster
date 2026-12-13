@@ -46,7 +46,7 @@ On the overview, click a drive to include it in the scan or skip it (the choice 
 - Files that are in use are **skipped, never forced**.
 - Your own files go to the **Recycle Bin** unless you choose "Delete for good".
 - Models that ComfyUI loads from its own folder are never ticked by "select all" buttons.
-- Nothing happens until you press **Clean** on the final check, which lists every item grouped by what will happen to it, with full paths.
+- Nothing happens until you press **Clean** on the final check, which lists every item grouped by what will happen to it, with full paths. Untick any item (or a whole section) there to keep it; only ticked items are cleaned.
 - SpaceMaster never sends anything about your files anywhere. The only thing it contacts is GitHub, to look for updates.
 
 ![Final check](docs/screenshots/review.png)
