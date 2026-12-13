@@ -1,0 +1,13 @@
+[package]
+name = "spacemaster-setup"
+version = "2.0.0"
+edition = "2021"
+description = "SpaceMaster installer"
+
+[[bin]]
+name = "SpaceMasterSetup"
+path = "main.rs"
+
+[dependencies]
+eframe = { version = "=0.29.1", default-features = false, features = ["glow", "default_fonts"] }
+winreg = "0.52"

@@ -1,0 +1,12 @@
+# Builds with the LLVM-flavoured Windows target and the linker that ships inside Rust itself,
+# so no Visual Studio, MinGW or other external tools are needed.
+# For a release (both exes + update manifest in dist\) run:  cargo ship
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes", "-L", "native=implibs"]
+
+[alias]
+ship = "run --release --bin release"
