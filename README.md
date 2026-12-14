@@ -6,6 +6,17 @@ Built for people whose drives fill up from AI tools, games and dev work: browser
 
 ![Overview](docs/screenshots/overview.png)
 
+## The Master family
+
+All free and open source, all made the same careful way. **[MasterSuite](https://github.com/OrionVW42/MasterSuite)** has every tool in one app, a tab each.
+
+| App | What it does |
+|---|---|
+| [MasterSuite](https://github.com/OrionVW42/MasterSuite) | All of the tools below in one app, a tab each. Each tool only runs when you start it. |
+| **SpaceMaster** (this one) | Safe disk space cleaner |
+| [FrameMaster](https://github.com/OrionVW42/FrameMaster) | Safe gaming tune-up |
+| [UpdateMaster](https://github.com/OrionVW42/UpdateMaster) | Keeps your whole PC up to date and healthy |
+
 ## Download
 
 Get the latest version from **[Releases](https://github.com/OrionVW42/SpaceMaster/releases/latest)**:
@@ -13,7 +24,7 @@ Get the latest version from **[Releases](https://github.com/OrionVW42/SpaceMaste
 | File | What it is |
 |---|---|
 | `SpaceMaster.exe` | **Standalone.** Double-click and go, nothing gets installed. |
-| `SpaceMasterSetup.exe` | **Installer.** Installs for your Windows account only (no admin prompt), adds Start menu and Desktop shortcuts, and can be removed from Settings > Apps. Silent install: `SpaceMasterSetup.exe /S` |
+| `SpaceMasterSetup.exe` | **Installer.** Installs for your Windows account only (no admin prompt), adds Start menu and Desktop shortcuts, and can be removed from Settings > Apps. The installer opens the app only when you press Finish. Silent install: `SpaceMasterSetup.exe /S` |
 
 Nothing else needs to be installed. SpaceMaster **updates itself**: at start (or from Settings > Check for updates) it looks at this repository's Releases, downloads a newer version in the background, checks it against the published SHA-256 fingerprint, and swaps it in the next time it opens (or right away with *Restart to update*). You can turn automatic checks off in Settings.
 

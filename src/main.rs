@@ -1,16 +1,7 @@
 #![windows_subsystem = "windows"]
 //! SpaceMaster 2: a safe disk space cleaner for Windows 10/11. Nothing to install; runs as a single .exe.
-mod engine;
-mod media;
-mod guard;
-mod rules;
-mod scan;
-mod theme;
-mod ui;
-mod demo;
-mod update;
-mod win;
-mod zip;
+#[allow(unused_imports)]
+use spacemaster::*;
 
 use eframe::egui;
 use std::sync::Arc;

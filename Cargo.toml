@@ -1,8 +1,12 @@
 [package]
 name = "spacemaster"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "SpaceMaster - safe disk space cleaner"
+
+[lib]
+name = "spacemaster"
+path = "src/lib.rs"
 
 [[bin]]
 name = "SpaceMaster"

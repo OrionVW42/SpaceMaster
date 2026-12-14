@@ -243,6 +243,9 @@ pub struct App {
     skip: HashSet<String>,
     up: Arc<Mutex<update::Status>>,
     auto_update: bool,
+    /// Running inside MasterSuite: the suite does updates and admin restarts.
+    embedded: bool,
+    ask: Option<SuiteAsk>,
 }
 
 enum A {
@@ -300,8 +303,15 @@ fn bgr(c: Color32) -> u32 {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<ShotCfg>, demo: bool, updated: bool) -> App {
-        install_fonts(&cc.egui_ctx);
-        apply_style(&cc.egui_ctx);
+        Self::build(&cc.egui_ctx, shot, demo, updated, false)
+    }
+    /// SpaceMaster inside MasterSuite's tab: no self-update (the suite updates itself), admin restarts go through the suite.
+    pub fn new_embedded(ctx: &egui::Context) -> App {
+        Self::build(ctx, None, false, false, true)
+    }
+    fn build(ctx: &egui::Context, shot: Option<ShotCfg>, demo: bool, updated: bool, embedded: bool) -> App {
+        install_fonts(ctx);
+        apply_style(ctx);
         crate::guard::init();
         let mut a = App {
             page: Page::Overview,
@@ -327,6 +337,8 @@ impl App {
             skip: if demo { ["D:\\".to_string()].into_iter().collect() } else { update::skipped_drives() },
             up: Arc::new(Mutex::new(update::Status::Idle)),
             auto_update: update::auto_update(),
+            embedded,
+            ask: None,
         };
         if demo {
             // Made-up sample data for screenshots: nothing from this PC is shown.
@@ -350,7 +362,7 @@ impl App {
             a.load_drives();
             if a.shot.is_some() {
                 a.start_scan();
-            } else if a.auto_update {
+            } else if a.auto_update && !a.embedded {
                 a.check_update();
             }
         }
@@ -541,7 +553,9 @@ impl App {
                 }
                 A::Reveal(p) => win::reveal(&p),
                 A::Admin => {
-                    if let Ok(exe) = std::env::current_exe() {
+                    if self.embedded {
+                        self.ask = Some(SuiteAsk::RestartAsAdmin);
+                    } else if let Ok(exe) = std::env::current_exe() {
                         if win::shell_open("runas", &exe.to_string_lossy(), "") {
                             std::process::exit(0);
                         }
@@ -758,7 +772,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); // never abandon a clean-up half way
             self.flash = Some(("Please wait: SpaceMaster is finishing the clean-up.".into(), ctx.input(|i| i.time)));
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if !self.embedded && ctx.input(|i| i.viewport().close_requested()) {
             if let Some(s) = &self.scanning {
                 s.prog.cancel.store(true, Ordering::Relaxed);
             }
@@ -2581,6 +2595,10 @@ fn settings_page(ui: &mut Ui, app: &App, acts: &mut Vec<A>) {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("Updates").font(fsb(16.0)).color(TEXT));
                 ui.add_space(2.0);
+                if app.embedded {
+                    ui.label(egui::RichText::new(format!("SpaceMaster {} is part of MasterSuite, which keeps itself and all its tools up to date (MasterSuite > Settings).", update::VERSION)).font(f(13.5)).color(SUB));
+                    return;
+                }
                 ui.label(
                     egui::RichText::new(format!(
                         "You have SpaceMaster {}. New versions come from github.com/{} . A new version is downloaded in the background, checked against its published fingerprint (SHA-256), and installs itself the next time you open SpaceMaster. Nothing is ever installed in the middle of a clean-up.",
@@ -2717,4 +2735,39 @@ fn done_page(ui: &mut Ui, dn: &DoneState, acts: &mut Vec<A>) {
             }
         });
     });
+}
+
+// ---------- inside MasterSuite ----------
+/// What an app inside MasterSuite asks the suite to do (the suite checks nothing else is busy first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuiteAsk {
+    RestartAsAdmin,
+}
+
+impl App {
+    /// Make this app's colours the active ones (when its tab is shown).
+    pub fn activate(&self, ctx: &egui::Context) {
+        apply_style(ctx);
+    }
+    /// Keep background work moving while another tab is shown.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
+    /// What it's in the middle of, if anything (closing or restarting must wait).
+    pub fn busy_reason(&self) -> Option<String> {
+        if self.cleaning.is_some() {
+            Some("cleaning up".into())
+        } else if self.scanning.is_some() {
+            Some("scanning".into())
+        } else {
+            None
+        }
+    }
+    /// Why Windows needs a restart to finish this app's work (SpaceMaster never needs one).
+    pub fn restart_needed(&self) -> Option<String> {
+        None
+    }
+    pub fn take_ask(&mut self) -> Option<SuiteAsk> {
+        self.ask.take()
+    }
 }
